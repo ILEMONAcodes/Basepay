@@ -1,0 +1,29 @@
+[profile.default]
+src = "src"
+out = "out"
+libs = ["lib"]
+solc_version = "0.8.24"
+
+# Fuzz runs: 10000 for invariant/split math tests (set per test with `vm.assume` or in test)
+# Default is 256; override in specific tests via `forge test --fuzz-runs 10000`
+
+# Remappings for OpenZeppelin and forge-std
+remappings = [
+    "@openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/",
+    "forge-std/=lib/forge-std/src/"
+]
+
+# See more config options https://github.com/foundry-rs/foundry/blob/master/crates/config/README.md#all-options
+
+[rpc_endpoints]
+# Base Sepolia testnet (chain ID 84532)
+# Docs: https://docs.base.org/get-started/connect-to-base
+base_sepolia = "https://sepolia.base.org"
+
+# Base Sepolia sequencer for transaction submission
+base_sepolia_sequencer = "https://sepolia-sequencer.base.org"
+
+[etherscan]
+# Base Sepolia uses Basescan (same API as Etherscan)
+# Get API key at https://sepolia.basescan.org/apis
+base_sepolia = { url = "https://api-sepolia.basescan.org/api", key = "${ETHERSCAN_API_KEY}" }
