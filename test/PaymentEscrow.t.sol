@@ -164,7 +164,7 @@ contract PaymentEscrowTest is Test {
 
     function testCharge_Success() public {
         // Prepare payment info
-        PaymentEscrow.PaymentInfo memory info = _makePaymentInfo(
+        CoreLib.PaymentInfo memory info = _makePaymentInfo(
             receiver,
             1_000_000, // 1 USDC
             FEE_BPS,
@@ -207,7 +207,7 @@ contract PaymentEscrowTest is Test {
 
     function testCharge_ExactFeeBps() public {
         // Payer sets maxFeeBps exactly = platform feeBps
-        PaymentEscrow.PaymentInfo memory info = _makePaymentInfo(
+        CoreLib.PaymentInfo memory info = _makePaymentInfo(
             receiver,
             5_000_000, // 5 USDC
             FEE_BPS, // exactly 100 bps
@@ -228,7 +228,7 @@ contract PaymentEscrowTest is Test {
 
     function testCharge_MaxFeeBpsHigherThanPlatform() public {
         // Payer allows higher fee than platform charges — should work
-        PaymentEscrow.PaymentInfo memory info = _makePaymentInfo(
+        CoreLib.PaymentInfo memory info = _makePaymentInfo(
             receiver,
             1_000_000,
             500, // 5% max, platform charges 1%
@@ -249,7 +249,7 @@ contract PaymentEscrowTest is Test {
         vm.prank(admin);
         escrow.setFeeBps(0);
 
-        PaymentEscrow.PaymentInfo memory info =
+        CoreLib.PaymentInfo memory info =
             _makePaymentInfo(receiver, 1_000_000, 0, block.timestamp + _oneHour(), 4, payer);
 
         vm.prank(operator);
@@ -262,7 +262,7 @@ contract PaymentEscrowTest is Test {
     // ============ REVERT TESTS ============
 
     function testCharge_Revert_ZeroAmount() public {
-        PaymentEscrow.PaymentInfo memory info = _makePaymentInfo(
+        CoreLib.PaymentInfo memory info = _makePaymentInfo(
             receiver,
             0, // zero amount
             FEE_BPS,
@@ -277,7 +277,7 @@ contract PaymentEscrowTest is Test {
     }
 
     function testCharge_Revert_ZeroReceiver() public {
-        PaymentEscrow.PaymentInfo memory info = _makePaymentInfo(
+        CoreLib.PaymentInfo memory info = _makePaymentInfo(
             address(0), // zero receiver
             1_000_000,
             FEE_BPS,
@@ -292,7 +292,7 @@ contract PaymentEscrowTest is Test {
     }
 
     function testCharge_Revert_ZeroPayer() public {
-        PaymentEscrow.PaymentInfo memory info = _makePaymentInfo(
+        CoreLib.PaymentInfo memory info = _makePaymentInfo(
             receiver,
             1_000_000,
             FEE_BPS,
@@ -307,7 +307,7 @@ contract PaymentEscrowTest is Test {
     }
 
     function testCharge_Revert_ZeroCollector() public {
-        PaymentEscrow.PaymentInfo memory info =
+        CoreLib.PaymentInfo memory info =
             _makePaymentInfo(receiver, 1_000_000, FEE_BPS, block.timestamp + _oneHour(), 8, payer);
 
         vm.prank(operator);
@@ -319,7 +319,7 @@ contract PaymentEscrowTest is Test {
         // Use a fixed past timestamp to avoid underflow (Anvil starts at timestamp 1)
         // 3600 = 1 hour ago from genesis, but Anvil starts at 0 or 1
         // So use a timestamp that's definitely in the past: 0
-        PaymentEscrow.PaymentInfo memory info = _makePaymentInfo(
+        CoreLib.PaymentInfo memory info = _makePaymentInfo(
             receiver,
             1_000_000,
             FEE_BPS,
@@ -335,7 +335,7 @@ contract PaymentEscrowTest is Test {
 
     function testCharge_Revert_MaxFeeBpsTooLow() public {
         // Payer sets maxFeeBps < platform feeBps
-        PaymentEscrow.PaymentInfo memory info = _makePaymentInfo(
+        CoreLib.PaymentInfo memory info = _makePaymentInfo(
             receiver,
             1_000_000,
             50, // 0.5% max, platform charges 1%
@@ -350,7 +350,7 @@ contract PaymentEscrowTest is Test {
     }
 
     function testCharge_Revert_Replay() public {
-        PaymentEscrow.PaymentInfo memory info =
+        CoreLib.PaymentInfo memory info =
             _makePaymentInfo(receiver, 1_000_000, FEE_BPS, block.timestamp + _oneHour(), 11, payer);
 
         // First charge succeeds
@@ -367,7 +367,7 @@ contract PaymentEscrowTest is Test {
         // Configure mock to return different amount
         mockCollector.setReturnAmount(500_000); // return less than requested
 
-        PaymentEscrow.PaymentInfo memory info =
+        CoreLib.PaymentInfo memory info =
             _makePaymentInfo(receiver, 1_000_000, FEE_BPS, block.timestamp + _oneHour(), 12, payer);
 
         vm.prank(operator);
@@ -436,7 +436,7 @@ contract PaymentEscrowTest is Test {
         // In this design, anyone can call charge (permissionless operator)
         // The security comes from: collector validates payer's signature
         // So stranger CAN call charge if they have valid auth — this is by design
-        PaymentEscrow.PaymentInfo memory info =
+        CoreLib.PaymentInfo memory info =
             _makePaymentInfo(receiver, 1_000_000, FEE_BPS, block.timestamp + _oneHour(), 13, payer);
 
         vm.prank(stranger); // stranger acts as operator
@@ -454,8 +454,8 @@ contract PaymentEscrowTest is Test {
         uint256 _expiry,
         uint256 _nonce,
         address _payer
-    ) internal pure returns (PaymentEscrow.PaymentInfo memory) {
-        return PaymentEscrow.PaymentInfo({
+    ) internal pure returns (CoreLib.PaymentInfo memory) {
+        return CoreLib.PaymentInfo({
             receiver: _receiver,
             amount: _amount,
             maxFeeBps: _maxFeeBps,
@@ -470,7 +470,7 @@ contract PaymentEscrowTest is Test {
     // ============ AUTHORIZE / CAPTURE / VOID / EXPIRE TESTS (S3) ============
 
     function testAuthorize_Success() public {
-        PaymentEscrow.PaymentInfo memory info = _makePaymentInfo(
+        CoreLib.PaymentInfo memory info = _makePaymentInfo(
             receiver,
             1_000_000, // 1 USDC
             FEE_BPS,
@@ -507,7 +507,7 @@ contract PaymentEscrowTest is Test {
     }
 
     function testAuthorize_Revert_Expired() public {
-        PaymentEscrow.PaymentInfo memory info = _makePaymentInfo(
+        CoreLib.PaymentInfo memory info = _makePaymentInfo(
             receiver,
             1_000_000,
             FEE_BPS,
@@ -522,7 +522,7 @@ contract PaymentEscrowTest is Test {
     }
 
     function testAuthorize_Revert_Replay() public {
-        PaymentEscrow.PaymentInfo memory info =
+        CoreLib.PaymentInfo memory info =
             _makePaymentInfo(receiver, 1_000_000, FEE_BPS, block.timestamp + _oneHour(), 102, payer);
 
         mockCollector.setReturnAmount(info.amount);
@@ -539,7 +539,7 @@ contract PaymentEscrowTest is Test {
 
     function testCapture_Success_Full() public {
         // First authorize
-        PaymentEscrow.PaymentInfo memory info = _makePaymentInfo(
+        CoreLib.PaymentInfo memory info = _makePaymentInfo(
             receiver,
             1_000_000, // 1 USDC
             FEE_BPS,
@@ -584,7 +584,7 @@ contract PaymentEscrowTest is Test {
 
     function testCapture_Success_Partial() public {
         // First authorize
-        PaymentEscrow.PaymentInfo memory info = _makePaymentInfo(
+        CoreLib.PaymentInfo memory info = _makePaymentInfo(
             receiver,
             1_000_000, // 1 USDC authorized
             FEE_BPS,
@@ -634,7 +634,7 @@ contract PaymentEscrowTest is Test {
 
     function testCapture_Revert_OverCapture() public {
         // First authorize
-        PaymentEscrow.PaymentInfo memory info =
+        CoreLib.PaymentInfo memory info =
             _makePaymentInfo(receiver, 1_000_000, FEE_BPS, block.timestamp + _oneHour(), 105, payer);
 
         mockCollector.setReturnAmount(info.amount);
@@ -651,7 +651,7 @@ contract PaymentEscrowTest is Test {
 
     function testCapture_Revert_Expired() public {
         // Authorize with short expiry
-        PaymentEscrow.PaymentInfo memory info = _makePaymentInfo(
+        CoreLib.PaymentInfo memory info = _makePaymentInfo(
             receiver,
             1_000_000,
             FEE_BPS,
@@ -677,7 +677,7 @@ contract PaymentEscrowTest is Test {
 
     function testVoid_Success() public {
         // First authorize
-        PaymentEscrow.PaymentInfo memory info =
+        CoreLib.PaymentInfo memory info =
             _makePaymentInfo(receiver, 1_000_000, FEE_BPS, block.timestamp + _oneHour(), 107, payer);
 
         mockCollector.setReturnAmount(info.amount);
@@ -712,7 +712,7 @@ contract PaymentEscrowTest is Test {
 
     function testVoid_Revert_AlreadyVoided() public {
         // First authorize
-        PaymentEscrow.PaymentInfo memory info =
+        CoreLib.PaymentInfo memory info =
             _makePaymentInfo(receiver, 1_000_000, FEE_BPS, block.timestamp + _oneHour(), 108, payer);
 
         mockCollector.setReturnAmount(info.amount);
@@ -733,7 +733,7 @@ contract PaymentEscrowTest is Test {
 
     function testExpire_Success() public {
         // First authorize
-        PaymentEscrow.PaymentInfo memory info = _makePaymentInfo(
+        CoreLib.PaymentInfo memory info = _makePaymentInfo(
             receiver,
             1_000_000,
             FEE_BPS,
@@ -769,7 +769,7 @@ contract PaymentEscrowTest is Test {
 
     function testExpire_Revert_NotExpired() public {
         // First authorize with future expiry
-        PaymentEscrow.PaymentInfo memory info =
+        CoreLib.PaymentInfo memory info =
             _makePaymentInfo(receiver, 1_000_000, FEE_BPS, block.timestamp + _oneHour(), 110, payer);
 
         mockCollector.setReturnAmount(info.amount);
@@ -794,7 +794,7 @@ contract PaymentEscrowTest is Test {
 
     function testExpire_Revert_AlreadyExpired() public {
         // First authorize with short expiry
-        PaymentEscrow.PaymentInfo memory info = _makePaymentInfo(
+        CoreLib.PaymentInfo memory info = _makePaymentInfo(
             receiver,
             1_000_000,
             FEE_BPS,
@@ -826,7 +826,7 @@ contract PaymentEscrowTest is Test {
 
     function testRefund_Success_Full() public {
         // Authorize -> Capture full -> Refund full (merchant portion only)
-        PaymentEscrow.PaymentInfo memory info = _makePaymentInfo(
+        CoreLib.PaymentInfo memory info = _makePaymentInfo(
             receiver,
             1_000_000, // 1 USDC
             FEE_BPS,
@@ -870,7 +870,7 @@ contract PaymentEscrowTest is Test {
 
     function testRefund_Success_Partial() public {
         // Authorize -> Capture full -> Refund partial
-        PaymentEscrow.PaymentInfo memory info =
+        CoreLib.PaymentInfo memory info =
             _makePaymentInfo(receiver, 1_000_000, FEE_BPS, block.timestamp + _oneHour(), 201, payer);
 
         mockCollector.setReturnAmount(info.amount);
@@ -901,7 +901,7 @@ contract PaymentEscrowTest is Test {
 
     function testRefund_MultiplePartial() public {
         // Authorize -> Capture full -> Multiple partial refunds until fully refunded
-        PaymentEscrow.PaymentInfo memory info =
+        CoreLib.PaymentInfo memory info =
             _makePaymentInfo(receiver, 1_000_000, FEE_BPS, block.timestamp + _oneHour(), 202, payer);
 
         mockCollector.setReturnAmount(info.amount);
@@ -941,7 +941,7 @@ contract PaymentEscrowTest is Test {
 
     function testRefund_Revert_NotCaptured() public {
         // Try to refund without capturing (AUTHORIZED state)
-        PaymentEscrow.PaymentInfo memory info =
+        CoreLib.PaymentInfo memory info =
             _makePaymentInfo(receiver, 1_000_000, FEE_BPS, block.timestamp + _oneHour(), 203, payer);
 
         mockCollector.setReturnAmount(info.amount);
@@ -958,7 +958,7 @@ contract PaymentEscrowTest is Test {
 
     function testRefund_Revert_WindowExpired() public {
         // Authorize -> Capture -> Warp past refund window -> Try refund
-        PaymentEscrow.PaymentInfo memory info =
+        CoreLib.PaymentInfo memory info =
             _makePaymentInfo(receiver, 1_000_000, FEE_BPS, block.timestamp + _oneHour(), 204, payer);
 
         mockCollector.setReturnAmount(info.amount);
@@ -982,7 +982,7 @@ contract PaymentEscrowTest is Test {
 
     function testRefund_Revert_OverRefund() public {
         // Authorize -> Capture -> Try to refund more than captured
-        PaymentEscrow.PaymentInfo memory info =
+        CoreLib.PaymentInfo memory info =
             _makePaymentInfo(receiver, 1_000_000, FEE_BPS, block.timestamp + _oneHour(), 205, payer);
 
         mockCollector.setReturnAmount(info.amount);
@@ -1003,7 +1003,7 @@ contract PaymentEscrowTest is Test {
 
     function testRefund_Revert_ZeroAmount() public {
         // Authorize -> Capture -> Try to refund zero
-        PaymentEscrow.PaymentInfo memory info =
+        CoreLib.PaymentInfo memory info =
             _makePaymentInfo(receiver, 1_000_000, FEE_BPS, block.timestamp + _oneHour(), 206, payer);
 
         mockCollector.setReturnAmount(info.amount);
@@ -1024,7 +1024,7 @@ contract PaymentEscrowTest is Test {
 
     function testRefund_Revert_AlreadyFullyRefunded() public {
         // Authorize -> Capture -> Full refund (merchant portion) -> Try to refund again
-        PaymentEscrow.PaymentInfo memory info =
+        CoreLib.PaymentInfo memory info =
             _makePaymentInfo(receiver, 1_000_000, FEE_BPS, block.timestamp + _oneHour(), 207, payer);
 
         mockCollector.setReturnAmount(info.amount);
@@ -1055,7 +1055,7 @@ contract PaymentEscrowTest is Test {
 
     function testRefund_PartialCaptureThenRefund() public {
         // Authorize -> Full capture -> Partial refund of merchant portion
-        PaymentEscrow.PaymentInfo memory info =
+        CoreLib.PaymentInfo memory info =
             _makePaymentInfo(receiver, 1_000_000, FEE_BPS, block.timestamp + _oneHour(), 208, payer);
 
         mockCollector.setReturnAmount(info.amount);
@@ -1095,7 +1095,7 @@ contract PaymentEscrowTest is Test {
 
     function _testSplit_Basic() internal {
         // Authorize -> Capture -> Split full merchant portion among 3 recipients
-        PaymentEscrow.PaymentInfo memory info = _makePaymentInfo(
+        CoreLib.PaymentInfo memory info = _makePaymentInfo(
             receiver,
             1_000_000, // 1 USDC
             FEE_BPS,
@@ -1119,10 +1119,18 @@ contract PaymentEscrowTest is Test {
         uint256 merchantPortion = info.amount - feeAmount; // 990,000
 
         // Split among 3 recipients: 30% (297,000), 30% (297,000), 40% (396,000)
-        PaymentEscrow.SplitShare[] memory shares = new PaymentEscrow.SplitShare[](3);
-        shares[0] = PaymentEscrow.SplitShare(seller1, 3000, keccak256("item1"));
-        shares[1] = PaymentEscrow.SplitShare(seller2, 3000, keccak256("item2"));
-        shares[2] = PaymentEscrow.SplitShare(seller3, 4000, keccak256("item3"));
+        address[] memory recipients = new address[](3);
+        recipients[0] = seller1;
+        recipients[1] = seller2;
+        recipients[2] = seller3;
+        uint256[] memory bps = new uint256[](3);
+        bps[0] = 3000;
+        bps[1] = 3000;
+        bps[2] = 4000;
+        bytes32[] memory metadata = new bytes32[](3);
+        metadata[0] = keccak256("item1");
+        metadata[1] = keccak256("item2");
+        metadata[2] = keccak256("item3");
 
         // Track balances before
         uint256 seller1Before = usdc.balanceOf(seller1);
@@ -1131,29 +1139,15 @@ contract PaymentEscrowTest is Test {
 
         // Operator (merchant) calls split
         vm.prank(operator);
-        address[] memory expectedRecipients = new address[](3);
-        expectedRecipients[0] = seller1;
-        expectedRecipients[1] = seller2;
-        expectedRecipients[2] = seller3;
-        uint256[] memory expectedBps = new uint256[](3);
-        expectedBps[0] = 3000;
-        expectedBps[1] = 3000;
-        expectedBps[2] = 4000;
         uint256[] memory expectedAmounts = new uint256[](3);
         expectedAmounts[0] = 297_000;
         expectedAmounts[1] = 297_000;
         expectedAmounts[2] = 396_000;
-        bytes32[] memory expectedMetadata = new bytes32[](3);
-        expectedMetadata[0] = keccak256("item1");
-        expectedMetadata[1] = keccak256("item2");
-        expectedMetadata[2] = keccak256("item3");
 
         vm.expectEmit(true, true, false, true);
-        emit PaymentEscrow.PaymentSplit(
-            paymentId, expectedRecipients, expectedBps, expectedAmounts, expectedMetadata, merchantPortion
-        );
+        emit PaymentEscrow.PaymentSplit(paymentId, recipients, bps, expectedAmounts, metadata, merchantPortion);
 
-        escrow.split(paymentId, shares);
+        escrow.split(paymentId, recipients, bps, metadata);
 
         // Verify balances
         assertEq(usdc.balanceOf(seller1), seller1Before + 297_000);
@@ -1184,7 +1178,7 @@ contract PaymentEscrowTest is Test {
 
     function testSplit_Success_RemainderToLast() public {
         // Test that last recipient gets exact remainder (no dust)
-        PaymentEscrow.PaymentInfo memory info = _makePaymentInfo(
+        CoreLib.PaymentInfo memory info = _makePaymentInfo(
             receiver,
             1_000_001, // 1 USDC + 1 wei (odd amount)
             FEE_BPS,
@@ -1206,13 +1200,18 @@ contract PaymentEscrowTest is Test {
         uint256 merchantPortion = 990001;
 
         // Split 3333, 3333, 3334 = 10000
-        PaymentEscrow.SplitShare[] memory shares = new PaymentEscrow.SplitShare[](3);
-        shares[0] = PaymentEscrow.SplitShare(seller1, 3333, bytes32(0));
-        shares[1] = PaymentEscrow.SplitShare(seller2, 3333, bytes32(0));
-        shares[2] = PaymentEscrow.SplitShare(seller3, 3334, bytes32(0));
+        address[] memory recipients = new address[](3);
+        recipients[0] = seller1;
+        recipients[1] = seller2;
+        recipients[2] = seller3;
+        uint256[] memory bps = new uint256[](3);
+        bps[0] = 3333;
+        bps[1] = 3333;
+        bps[2] = 3334;
+        bytes32[] memory metadata = new bytes32[](3);
 
         vm.prank(operator);
-        escrow.split(paymentId, shares);
+        escrow.split(paymentId, recipients, bps, metadata);
 
         // MATH: 990001 * 3333 / 10000 = 329967 (integer division rounds down)
         // Last gets remainder: 990001 - 329967 - 329967 = 330067
@@ -1226,7 +1225,7 @@ contract PaymentEscrowTest is Test {
 
     function testSplit_Revert_NotCaptured() public {
         // Try to split from AUTHORIZED state
-        PaymentEscrow.PaymentInfo memory info =
+        CoreLib.PaymentInfo memory info =
             _makePaymentInfo(receiver, 1_000_000, FEE_BPS, block.timestamp + _oneHour(), 302, payer);
 
         mockCollector.setReturnAmount(info.amount);
@@ -1235,16 +1234,19 @@ contract PaymentEscrowTest is Test {
 
         bytes32 paymentId = escrow.hashPaymentInfo(info);
 
-        PaymentEscrow.SplitShare[] memory shares = new PaymentEscrow.SplitShare[](1);
-        shares[0] = PaymentEscrow.SplitShare(seller1, 10_000, bytes32(0));
+        address[] memory recipients = new address[](1);
+        recipients[0] = seller1;
+        uint256[] memory bps = new uint256[](1);
+        bps[0] = 10_000;
+        bytes32[] memory metadata = new bytes32[](1);
 
         vm.prank(operator);
         vm.expectRevert(PaymentEscrow.NotCaptured.selector);
-        escrow.split(paymentId, shares);
+        escrow.split(paymentId, recipients, bps, metadata);
     }
 
     function testSplit_Revert_EmptyShares() public {
-        PaymentEscrow.PaymentInfo memory info =
+        CoreLib.PaymentInfo memory info =
             _makePaymentInfo(receiver, 1_000_000, FEE_BPS, block.timestamp + _oneHour(), 303, payer);
 
         mockCollector.setReturnAmount(info.amount);
@@ -1255,15 +1257,17 @@ contract PaymentEscrowTest is Test {
         vm.prank(operator);
         escrow.capture(paymentId, info.amount);
 
-        PaymentEscrow.SplitShare[] memory shares = new PaymentEscrow.SplitShare[](0);
+        address[] memory recipients = new address[](0);
+        uint256[] memory bps = new uint256[](0);
+        bytes32[] memory metadata = new bytes32[](0);
 
         vm.prank(operator);
         vm.expectRevert(PaymentEscrow.InvalidSplitShares.selector);
-        escrow.split(paymentId, shares);
+        escrow.split(paymentId, recipients, bps, metadata);
     }
 
     function testSplit_Revert_ZeroBps() public {
-        PaymentEscrow.PaymentInfo memory info =
+        CoreLib.PaymentInfo memory info =
             _makePaymentInfo(receiver, 1_000_000, FEE_BPS, block.timestamp + _oneHour(), 304, payer);
 
         mockCollector.setReturnAmount(info.amount);
@@ -1274,17 +1278,21 @@ contract PaymentEscrowTest is Test {
         vm.prank(operator);
         escrow.capture(paymentId, info.amount);
 
-        PaymentEscrow.SplitShare[] memory shares = new PaymentEscrow.SplitShare[](2);
-        shares[0] = PaymentEscrow.SplitShare(seller1, 0, bytes32(0)); // zero bps
-        shares[1] = PaymentEscrow.SplitShare(seller2, 10_000, bytes32(0));
+        address[] memory recipients = new address[](2);
+        recipients[0] = seller1;
+        recipients[1] = seller2;
+        uint256[] memory bps = new uint256[](2);
+        bps[0] = 0; // zero bps
+        bps[1] = 10_000;
+        bytes32[] memory metadata = new bytes32[](2);
 
         vm.prank(operator);
         vm.expectRevert(PaymentEscrow.InvalidSplitShares.selector);
-        escrow.split(paymentId, shares);
+        escrow.split(paymentId, recipients, bps, metadata);
     }
 
     function testSplit_Revert_ZeroAddress() public {
-        PaymentEscrow.PaymentInfo memory info =
+        CoreLib.PaymentInfo memory info =
             _makePaymentInfo(receiver, 1_000_000, FEE_BPS, block.timestamp + _oneHour(), 305, payer);
 
         mockCollector.setReturnAmount(info.amount);
@@ -1295,16 +1303,19 @@ contract PaymentEscrowTest is Test {
         vm.prank(operator);
         escrow.capture(paymentId, info.amount);
 
-        PaymentEscrow.SplitShare[] memory shares = new PaymentEscrow.SplitShare[](1);
-        shares[0] = PaymentEscrow.SplitShare(address(0), 10_000, bytes32(0)); // zero address
+        address[] memory recipients = new address[](1);
+        recipients[0] = address(0); // zero address
+        uint256[] memory bps = new uint256[](1);
+        bps[0] = 10_000;
+        bytes32[] memory metadata = new bytes32[](1);
 
         vm.prank(operator);
         vm.expectRevert(PaymentEscrow.ZeroAddress.selector);
-        escrow.split(paymentId, shares);
+        escrow.split(paymentId, recipients, bps, metadata);
     }
 
     function testSplit_Revert_SumNot10000() public {
-        PaymentEscrow.PaymentInfo memory info =
+        CoreLib.PaymentInfo memory info =
             _makePaymentInfo(receiver, 1_000_000, FEE_BPS, block.timestamp + _oneHour(), 306, payer);
 
         mockCollector.setReturnAmount(info.amount);
@@ -1316,13 +1327,17 @@ contract PaymentEscrowTest is Test {
         escrow.capture(paymentId, info.amount);
 
         // Sum = 9000 (not 10000)
-        PaymentEscrow.SplitShare[] memory shares = new PaymentEscrow.SplitShare[](2);
-        shares[0] = PaymentEscrow.SplitShare(seller1, 4000, bytes32(0));
-        shares[1] = PaymentEscrow.SplitShare(seller2, 5000, bytes32(0));
+        address[] memory recipients = new address[](2);
+        recipients[0] = seller1;
+        recipients[1] = seller2;
+        uint256[] memory bps = new uint256[](2);
+        bps[0] = 4000;
+        bps[1] = 5000;
+        bytes32[] memory metadata = new bytes32[](2);
 
         vm.prank(operator);
         vm.expectRevert(PaymentEscrow.InvalidSplitShares.selector);
-        escrow.split(paymentId, shares);
+        escrow.split(paymentId, recipients, bps, metadata);
     }
 
     function testSplit_Revert_SplitWindowExpired() public {
@@ -1330,7 +1345,7 @@ contract PaymentEscrowTest is Test {
         vm.prank(admin);
         escrow.setSplitWindow(1 hours);
 
-        PaymentEscrow.PaymentInfo memory info =
+        CoreLib.PaymentInfo memory info =
             _makePaymentInfo(receiver, 1_000_000, FEE_BPS, block.timestamp + _oneHour(), 307, payer);
 
         mockCollector.setReturnAmount(info.amount);
@@ -1344,12 +1359,15 @@ contract PaymentEscrowTest is Test {
         // Warp past split window
         vm.warp(block.timestamp + 1 hours + 1);
 
-        PaymentEscrow.SplitShare[] memory shares = new PaymentEscrow.SplitShare[](1);
-        shares[0] = PaymentEscrow.SplitShare(seller1, 10_000, bytes32(0));
+        address[] memory recipients = new address[](1);
+        recipients[0] = seller1;
+        uint256[] memory bps = new uint256[](1);
+        bps[0] = 10_000;
+        bytes32[] memory metadata = new bytes32[](1);
 
         vm.prank(operator);
         vm.expectRevert(PaymentEscrow.SplitWindowExpired.selector);
-        escrow.split(paymentId, shares);
+        escrow.split(paymentId, recipients, bps, metadata);
     }
 
     function testSplit_Fuzz_ExactBpsMath() public {
@@ -1358,7 +1376,7 @@ contract PaymentEscrowTest is Test {
         // For now, test a few edge cases manually
 
         // Case 1: 2 recipients, 5000 each
-        PaymentEscrow.PaymentInfo memory info =
+        CoreLib.PaymentInfo memory info =
             _makePaymentInfo(receiver, 1_000_000, FEE_BPS, block.timestamp + _oneHour(), 308, payer);
 
         mockCollector.setReturnAmount(info.amount);
@@ -1371,12 +1389,16 @@ contract PaymentEscrowTest is Test {
 
         uint256 merchantPortion = 990_000;
 
-        PaymentEscrow.SplitShare[] memory shares = new PaymentEscrow.SplitShare[](2);
-        shares[0] = PaymentEscrow.SplitShare(seller1, 5000, bytes32(0));
-        shares[1] = PaymentEscrow.SplitShare(seller2, 5000, bytes32(0));
+        address[] memory recipients = new address[](2);
+        recipients[0] = seller1;
+        recipients[1] = seller2;
+        uint256[] memory bps = new uint256[](2);
+        bps[0] = 5000;
+        bps[1] = 5000;
+        bytes32[] memory metadata = new bytes32[](2);
 
         vm.prank(operator);
-        escrow.split(paymentId, shares);
+        escrow.split(paymentId, recipients, bps, metadata);
 
         // Each gets 495,000
         assertEq(usdc.balanceOf(seller1), 495_000);
@@ -1612,10 +1634,23 @@ contract PaymentEscrowTest is Test {
     // ---- Happy Path Tests ----
 
     function testCreateSpendPermission_Success() public {
-        vm.prank(payer);
-        bytes32 permissionId = escrow.createSpendPermission(
-            payer, 100_000_000, 30 days, uint48(block.timestamp + 1 hours), uint48(block.timestamp + 365 days), 1
+        uint48 start = uint48(block.timestamp + 1 hours);
+        uint48 end = uint48(block.timestamp + 365 days);
+
+        // The return value, event, and storage must use the same token-bound permission ID.
+        bytes32 expectedId = keccak256(
+            abi.encode(
+                payer, address(escrow), address(usdc), uint160(100_000_000), uint48(30 days), start, end, uint256(1)
+            )
         );
+        vm.expectEmit(true, true, true, true, address(escrow));
+        emit PaymentEscrow.SpendPermissionCreated(
+            expectedId, payer, address(escrow), address(usdc), 100_000_000, 30 days, start, end
+        );
+
+        vm.prank(payer);
+        bytes32 permissionId = escrow.createSpendPermission(payer, 100_000_000, 30 days, start, end, 1);
+        assertEq(permissionId, expectedId);
 
         // Verify permission stored - unpack struct from mapping
         (address acc, address spender, address token, uint160 allow, uint48 per, uint48 st, uint48 en, uint256 sa,) =
@@ -1625,8 +1660,8 @@ contract PaymentEscrowTest is Test {
         assertEq(token, address(usdc));
         assertEq(allow, 100_000_000);
         assertEq(per, 30 days);
-        assertEq(st, uint48(block.timestamp + 1 hours));
-        assertEq(en, uint48(block.timestamp + 365 days));
+        assertEq(st, start);
+        assertEq(en, end);
         assertEq(sa, 1);
 
         assertEq(escrow.chargedThisPeriod(permissionId), 0);
@@ -1863,19 +1898,19 @@ contract PaymentEscrowTest is Test {
         // Create with end in future, then warp past it
         // Use testSigner who has known private key
         // Period = 1 hour, start = now, end = 2 hours from now (duration >= period)
+        uint48 start = uint48(vm.getBlockTimestamp());
+        uint48 end = start + 2 hours;
         vm.prank(testSigner);
-        bytes32 permissionId = escrow.createSpendPermission(
-            testSigner, 100_000_000, 1 hours, uint48(block.timestamp), uint48(block.timestamp + 2 hours), 21
-        );
+        bytes32 permissionId = escrow.createSpendPermission(testSigner, 100_000_000, 1 hours, start, end, 21);
 
         usdc.mint(testSigner, 1_000_000);
         vm.prank(testSigner);
         usdc.approve(address(escrow), type(uint256).max);
 
         // Warp past the permission end
-        vm.warp(block.timestamp + 3 hours);
+        vm.warp(uint256(end) + 1 hours);
 
-        bytes memory sig = _makeChargeSignature(permissionId, receiver, 1_000_000, block.timestamp);
+        bytes memory sig = _makeChargeSignature(permissionId, receiver, 1_000_000, _calcPeriodStart(start, 1 hours));
 
         vm.prank(operator);
         vm.expectRevert(PaymentEscrow.PermissionExpired.selector);
@@ -2077,8 +2112,8 @@ contract PaymentEscrowTest is Test {
         // Test period boundary calculations
         uint160 allowance = 100_000_000;
         uint48 period = 24 hours;
-        uint48 start = uint48(block.timestamp);
-        uint48 end = uint48(block.timestamp + 10 days);
+        uint48 start = uint48(vm.getBlockTimestamp());
+        uint48 end = start + 10 days;
         uint256 salt = 100;
 
         vm.prank(testSigner);
@@ -2089,9 +2124,9 @@ contract PaymentEscrowTest is Test {
         usdc.approve(address(escrow), type(uint256).max);
 
         // Charge at exact period boundary
-        vm.warp(block.timestamp + 24 hours); // exactly 1 period later
-        uint256 periodStart = start + ((block.timestamp - start) / period) * period;
-        assertEq(periodStart, start + period); // should be exactly periodStart + period
+        vm.warp(uint256(start) + period);
+        uint256 periodStart = _calcPeriodStart(start, period);
+        assertEq(periodStart, uint256(start) + period);
 
         uint256 amount = 50_000_000;
         bytes memory sig = _makeChargeSignature(permissionId, receiver, amount, periodStart);
@@ -2111,8 +2146,9 @@ contract PaymentEscrowTest is Test {
     function testSpendPermission_FullLifecycle_Period1And2() public {
         uint160 allowance = 100_000_000;
         uint48 period = 30 days;
-        uint48 start = uint48(block.timestamp);
-        uint48 end = uint48(block.timestamp + 365 days);
+        // WHY use the cheatcode: via-IR can reuse or recompute block.timestamp across vm.warp.
+        uint48 start = uint48(vm.getBlockTimestamp());
+        uint48 end = start + 365 days;
         uint256 salt = 200;
 
         vm.prank(testSigner);
@@ -2124,15 +2160,16 @@ contract PaymentEscrowTest is Test {
 
         // Period 1: 40 USDC
         uint256 amount1 = 40_000_000;
-        uint256 periodStart1 = block.timestamp;
+        uint256 periodStart1 = start;
         bytes memory sig1 = _makeChargeSignature(permissionId, receiver, amount1, periodStart1);
         vm.prank(operator);
         escrow.chargeOnSpendPermission(permissionId, receiver, amount1, sig1);
 
         // Period 2: warp to next period
-        vm.warp(block.timestamp + 30 days + 1);
+        vm.warp(uint256(start) + period + 1);
         uint256 amount2 = 60_000_000;
         uint256 periodStart2 = _calcPeriodStart(start, period);
+        assertEq(periodStart2, uint256(start) + period);
         bytes memory sig2 = _makeChargeSignature(permissionId, seller1, amount2, periodStart2);
         vm.prank(operator);
         escrow.chargeOnSpendPermission(permissionId, seller1, amount2, sig2);
