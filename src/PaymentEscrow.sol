@@ -6,30 +6,11 @@ import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import "@openzeppelin/contracts/access/Ownable.sol";
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import "./PurchaseReceipt.sol";
-
-/// @dev ERC-3009 collector interface — validates off-chain signature and pulls tokens
-/// @dev WHY separate interface: swap collectors (ERC3009, Permit2, PreApproval) without changing core
-interface IERC3009Collector {
-    function collect(address token, address from, address to, uint256 amount, bytes calldata auth)
-        external
-        returns (uint256);
-}
-
-/// @dev EIP-3009 token interface (USDC) — supports transferWithAuthorization
-/// @dev WHY extends IERC20: USDC is an ERC20 with EIP-3009 extension
-interface IERC3009Token is IERC20 {
-    function transferWithAuthorization(
-        address from,
-        address to,
-        uint256 value,
-        uint256 validAfter,
-        uint256 validBefore,
-        uint256 nonce,
-        uint8 v,
-        bytes32 r,
-        bytes32 s
-    ) external returns (bool);
-}
+import "./libraries/X402Lib.sol";
+import "./libraries/SpendPermissionLib.sol";
+import "./libraries/SplitLib.sol";
+import "./libraries/CoreLib.sol";
+import "./libraries/RefundLib.sol";
 
 /// @title PaymentEscrow — USDC payments with charge, authorize, capture, void, refund, split, payout
 /// @notice Implements the escrow state machine: NONE → AUTHORIZED → CAPTURED/VOIDED/EXPIRED → REFUNDED
@@ -40,6 +21,8 @@ interface IERC3009Token is IERC20 {
 contract PaymentEscrow is ReentrancyGuard, Ownable {
     using SafeERC20 for IERC20;
     using SafeERC20 for IERC3009Token;
+    using CoreLib for CoreLib.PaymentInfo;
+    using SpendPermissionLib for SpendPermissionLib.SpendPermission;
 
     // ============ ERRORS ============
     error InvalidPaymentInfo();
@@ -128,24 +111,9 @@ contract PaymentEscrow is ReentrancyGuard, Ownable {
 
     // ============ SPEND PERMISSION STATE (S7) ============
 
-    /// @dev Spend permission struct for recurring charges
-    /// @dev account = payer wallet, spender = this contract, allowance = max per period
-    /// @dev period = seconds per period, start/end = validity window, salt = unique nonce
-    struct SpendPermission {
-        address account; // payer (wallet that approves)
-        address spender; // this contract (collector)
-        address token; // USDC
-        uint160 allowance; // max amount per period (e.g., 100 USDC = 100_000_000)
-        uint48 period; // period length in seconds (e.g., 30 days = 2_592_000)
-        uint48 start; // start timestamp
-        uint48 end; // expiry timestamp
-        uint256 salt; // unique per permission (prevents replay)
-        bytes extraData; // future extensibility
-    }
-
     /// @dev Store spend permissions by permissionId
     /// @dev permissionId = keccak256(abi.encode(account, spender, token, allowance, period, start, end, salt))
-    mapping(bytes32 => SpendPermission) public spendPermissions;
+    mapping(bytes32 => SpendPermissionLib.SpendPermission) public spendPermissions;
 
     /// @dev Timestamp of last charge for period tracking
     mapping(bytes32 => uint256) public lastChargeTimestamp;
@@ -220,17 +188,9 @@ contract PaymentEscrow is ReentrancyGuard, Ownable {
     /// @dev Total amount already split for a payment
     mapping(bytes32 => uint256) public splitAmounts;
 
-    /// @dev Payment metadata for charge/authorize
-    struct PaymentInfo {
-        address receiver; // who receives the funds (minus fee)
-        uint256 amount; // total amount including fee
-        uint256 maxFeeBps; // max fee bps payer allows
-        uint256 expiry; // deadline for this payment
-        uint256 nonce; // unique per payment
-        address payer; // who pays (for signature verification)
-        bytes32 orderRef; // merchant's order reference (keccak256 of order ID)
-        bytes metadata; // JSON: items, shipping, customer info
-    }
+    /// @dev Payment metadata for charge/authorize - uses CoreLib.PaymentInfo
+    /// @dev WHY use library struct: avoids duplication, enables CoreLib functions via `using for`
+    using CoreLib for CoreLib.PaymentInfo;
 
     // ============ EVENTS ============
     event FeeBpsUpdated(uint256 indexed oldBps, uint256 indexed newBps);
@@ -450,52 +410,22 @@ contract PaymentEscrow is ReentrancyGuard, Ownable {
     /// @dev WHY nonReentrant: sends USDC out via collector
     /// @dev WHY checks-effects-interactions: mark usedPaymentId BEFORE token movement
     /// @dev SECURITY: Validates signature via collector; checks expiry, maxFeeBps, replay
-    function charge(PaymentInfo calldata info, address collector, bytes calldata auth) external nonReentrant {
-        // ---- VALIDATIONS ----
-        if (info.amount == 0) revert ZeroAmount();
-        if (info.receiver == address(0)) revert ZeroAddress();
-        if (info.payer == address(0)) revert ZeroAddress();
-        if (collector == address(0)) revert InvalidCollector();
-        if (block.timestamp > info.expiry) revert AuthExpired();
-        if (info.maxFeeBps < feeBps) revert InvalidFeeBps(); // payer set max < platform fee
+    function charge(CoreLib.PaymentInfo calldata info, address collector, bytes calldata auth) external nonReentrant {
+        // ---- VALIDATIONS & FEE CALCULATION (CoreLib) ----
+        (uint256 feeAmount, uint256 receiverAmount) = info.validateAndComputeFee(feeBps, block.timestamp);
 
         // Compute paymentId = hash of PaymentInfo (prevents replay)
-        bytes32 paymentId = hashPaymentInfo(info);
-        if (usedPaymentIds[paymentId]) revert PaymentAlreadyUsed(paymentId);
-
-        // ---- FEE CALCULATION ----
-        // MATH: fee = amount * feeBps / 10000 (integer division, rounds down)
-        // Platform fee goes to feeReceiver; receiver gets amount - fee
-        uint256 feeAmount = (info.amount * feeBps) / 10_000;
-        uint256 receiverAmount = info.amount - feeAmount;
+        bytes32 paymentId = info.hashPaymentInfo();
+        if (usedPaymentIds[paymentId]) revert CoreLib.PaymentAlreadyUsed(paymentId);
 
         // ---- MARK USED BEFORE TOKEN MOVEMENT (checks-effects-interactions) ----
         usedPaymentIds[paymentId] = true;
 
-        // ---- COLLECT FROM PAYER VIA COLLECTOR ----
-        // Collector validates ERC-3009 signature and pulls USDC from payer
-        // Returns actual amount collected (should == info.amount)
-        uint256 collected = IERC3009Collector(collector)
-            .collect(
-                address(usdc),
-                info.payer,
-                address(this), // escrow receives first
-                info.amount,
-                auth
-            );
+        // ---- COLLECT FROM PAYER VIA COLLECTOR (CoreLib) ----
+        CoreLib.collectViaCollector(address(this), collector, usdc, info.payer, info.amount, auth, info.amount);
 
-        // Sanity check: collector should pull exactly the requested amount
-        if (collected != info.amount) revert AmountExceedsMax();
-
-        // ---- DISTRIBUTE ----
-        // 1. Platform fee to feeReceiver
-        if (feeAmount > 0) {
-            usdc.safeTransfer(feeReceiver, feeAmount);
-        }
-        // 2. Remainder to merchant (receiver)
-        if (receiverAmount > 0) {
-            usdc.safeTransfer(info.receiver, receiverAmount);
-        }
+        // ---- DISTRIBUTE (CoreLib) ----
+        CoreLib.distributeAmounts(usdc, feeReceiver, feeAmount, info.receiver, receiverAmount);
 
         // ---- MINT SOULBOUND RECEIPT ----
         // Called after successful settlement; receiptContract only accepts calls from this escrow
@@ -514,18 +444,16 @@ contract PaymentEscrow is ReentrancyGuard, Ownable {
     /// @dev WHY nonReentrant: collector pulls tokens into escrow
     /// @dev WHY CEI: set escrowedAmounts + status BEFORE any transfers (though collector does transfer in)
     /// @dev SECURITY: Same validations as charge; locks funds for later capture
-    function authorize(PaymentInfo calldata info, address collector, bytes calldata auth) external nonReentrant {
-        // ---- VALIDATIONS (same as charge) ----
-        if (info.amount == 0) revert ZeroAmount();
-        if (info.receiver == address(0)) revert ZeroAddress();
-        if (info.payer == address(0)) revert ZeroAddress();
-        if (collector == address(0)) revert InvalidCollector();
-        if (block.timestamp > info.expiry) revert AuthExpired();
-        if (info.maxFeeBps < feeBps) revert InvalidFeeBps();
+    function authorize(CoreLib.PaymentInfo calldata info, address collector, bytes calldata auth)
+        external
+        nonReentrant
+    {
+        // ---- VALIDATIONS & FEE CALCULATION (CoreLib) ----
+        (uint256 feeAmount, uint256 receiverAmount) = info.validateAndComputeFee(feeBps, block.timestamp);
 
         // Compute paymentId = hash of PaymentInfo (prevents replay)
-        bytes32 paymentId = hashPaymentInfo(info);
-        if (usedPaymentIds[paymentId]) revert PaymentAlreadyUsed(paymentId);
+        bytes32 paymentId = info.hashPaymentInfo();
+        if (usedPaymentIds[paymentId]) revert CoreLib.PaymentAlreadyUsed(paymentId);
 
         // ---- MARK USED & SET STATE BEFORE COLLECTOR CALL (checks-effects-interactions) ----
         usedPaymentIds[paymentId] = true;
@@ -537,18 +465,8 @@ contract PaymentEscrow is ReentrancyGuard, Ownable {
         authorizedOrderRef[paymentId] = info.orderRef;
         authorizedMetadata[paymentId] = info.metadata;
 
-        // ---- COLLECT FROM PAYER VIA COLLECTOR (tokens pulled into escrow) ----
-        uint256 collected = IERC3009Collector(collector)
-            .collect(
-                address(usdc),
-                info.payer,
-                address(this), // escrow receives
-                info.amount,
-                auth
-            );
-
-        // Sanity check: collector should pull exactly the requested amount
-        if (collected != info.amount) revert AmountExceedsMax();
+        // ---- COLLECT FROM PAYER VIA COLLECTOR (CoreLib) ----
+        CoreLib.collectViaCollector(address(this), collector, usdc, info.payer, info.amount, auth, info.amount);
 
         // ---- EMIT EVENT ----
         emit PaymentAuthorized(paymentId, info.payer, info.receiver, info.amount, info.expiry, collector);
@@ -621,7 +539,10 @@ contract PaymentEscrow is ReentrancyGuard, Ownable {
         if (paymentStatus[paymentId] == PaymentStatus.VOIDED || paymentStatus[paymentId] == PaymentStatus.EXPIRED) {
             revert AlreadyVoided();
         }
+        // Check not authorized
         if (paymentStatus[paymentId] != PaymentStatus.AUTHORIZED) revert NotAuthorized();
+        // Check not expired (for void, must be before expiry)
+        if (block.timestamp > authorizedExpiry[paymentId]) revert NotExpired();
 
         uint256 amount = escrowedAmounts[paymentId];
         if (amount == 0) revert AlreadyVoided(); // defense in depth
@@ -631,6 +552,7 @@ contract PaymentEscrow is ReentrancyGuard, Ownable {
         // ---- UPDATE STATE BEFORE TRANSFER (checks-effects-interactions) ----
         escrowedAmounts[paymentId] = 0;
         paymentStatus[paymentId] = PaymentStatus.VOIDED;
+        usedPaymentIds[paymentId] = false; // Allow reuse
 
         // ---- RETURN FUNDS TO PAYER ----
         usdc.safeTransfer(payer, amount);
@@ -651,7 +573,9 @@ contract PaymentEscrow is ReentrancyGuard, Ownable {
         if (paymentStatus[paymentId] == PaymentStatus.VOIDED || paymentStatus[paymentId] == PaymentStatus.EXPIRED) {
             revert AlreadyVoided();
         }
+        // Check authorized
         if (paymentStatus[paymentId] != PaymentStatus.AUTHORIZED) revert NotAuthorized();
+        // Check expired
         if (block.timestamp <= authorizedExpiry[paymentId]) revert NotExpired();
 
         uint256 amount = escrowedAmounts[paymentId];
@@ -662,6 +586,7 @@ contract PaymentEscrow is ReentrancyGuard, Ownable {
         // ---- UPDATE STATE BEFORE TRANSFER (checks-effects-interactions) ----
         escrowedAmounts[paymentId] = 0;
         paymentStatus[paymentId] = PaymentStatus.EXPIRED;
+        usedPaymentIds[paymentId] = false; // Allow reuse
 
         // ---- RETURN FUNDS TO PAYER ----
         usdc.safeTransfer(payer, amount);
@@ -680,12 +605,15 @@ contract PaymentEscrow is ReentrancyGuard, Ownable {
     /// @dev SECURITY: Only CAPTURED payments; within refundWindow; amount <= captured - refunded
     /// @dev WHY permissionless: payer, merchant, or anyone can trigger refund
     function refund(bytes32 paymentId, uint256 amount) external nonReentrant {
-        // ---- VALIDATIONS ----
-        if (paymentStatus[paymentId] != PaymentStatus.CAPTURED) revert NotCaptured();
-        if (block.timestamp > capturedTimestamp[paymentId] + refundWindow) revert RefundWindowExpired();
-        if (amount == 0) revert ZeroAmount();
-        // Can refund up to held merchant portion minus already refunded
-        if (amount > heldForMerchant[paymentId] - refundedAmounts[paymentId]) revert RefundExceedsCaptured();
+        // ---- VALIDATIONS (RefundLib) ----
+        if (!RefundLib.checkRefundable(uint8(paymentStatus[paymentId]), capturedTimestamp[paymentId], refundWindow)) {
+            if (paymentStatus[paymentId] != PaymentStatus.CAPTURED) revert NotCaptured();
+            revert RefundWindowExpired();
+        }
+        if (!RefundLib.validateRefundAmount(amount, heldForMerchant[paymentId], refundedAmounts[paymentId])) {
+            if (amount == 0) revert ZeroAmount();
+            revert RefundExceedsCaptured();
+        }
 
         // ---- UPDATE STATE BEFORE TRANSFER (checks-effects-interactions) ----
         refundedAmounts[paymentId] += amount;
@@ -710,15 +638,18 @@ contract PaymentEscrow is ReentrancyGuard, Ownable {
     /// @dev WHY CEI: clear heldForMerchant BEFORE transfer
     /// @dev SECURITY: Only CAPTURED/REFUNDED after window; releases remaining held funds
     function release(bytes32 paymentId) external nonReentrant {
-        // ---- VALIDATIONS ----
-        if (paymentStatus[paymentId] != PaymentStatus.CAPTURED && paymentStatus[paymentId] != PaymentStatus.REFUNDED) {
-            revert NotCaptured();
+        // ---- VALIDATIONS (RefundLib) ----
+        if (!RefundLib.checkReleasable(uint8(paymentStatus[paymentId]), capturedTimestamp[paymentId], refundWindow)) {
+            if (
+                paymentStatus[paymentId] != PaymentStatus.CAPTURED && paymentStatus[paymentId] != PaymentStatus.REFUNDED
+            ) {
+                revert NotCaptured();
+            }
+            if (block.timestamp <= capturedTimestamp[paymentId] + refundWindow) revert RefundWindowExpired();
         }
-        if (block.timestamp <= capturedTimestamp[paymentId] + refundWindow) revert RefundWindowExpired();
-        if (heldForMerchant[paymentId] == 0) revert ZeroAmount(); // nothing to release
 
-        uint256 amount = heldForMerchant[paymentId] - refundedAmounts[paymentId];
-        if (amount == 0) revert ZeroAmount(); // already fully refunded
+        uint256 amount = RefundLib.calculateReleaseAmount(heldForMerchant[paymentId], refundedAmounts[paymentId]);
+        if (amount == 0) revert ZeroAmount();
 
         address receiver = authorizedReceiver[paymentId];
 
@@ -730,7 +661,6 @@ contract PaymentEscrow is ReentrancyGuard, Ownable {
 
         // ---- EMIT EVENT ----
         // Reuse PaymentCaptured event with feeAmount=0 to indicate release
-        // Or could add new event; for simplicity, emit PaymentCaptured with 0 fee
         emit PaymentCaptured(paymentId, receiver, amount, 0);
     }
 
@@ -738,16 +668,25 @@ contract PaymentEscrow is ReentrancyGuard, Ownable {
 
     /// @notice Split captured merchant funds among multiple recipients (exact bps, no dust)
     /// @param paymentId Hash of PaymentInfo from authorize()
-    /// @param shares Array of recipients with basis points (sum must = 10000)
+    /// @param recipients Array of recipient addresses
+    /// @param bps Array of basis points (sum must = 10000)
+    /// @param metadata Optional metadata for each split (for indexing/receipts)
     /// @dev WHY nonReentrant: sends USDC to multiple recipients
     /// @dev WHY onlyOperator: merchant controls their split, not permissionless
     /// @dev WHY CEI: update splitAmounts/splitShares BEFORE transfers
     /// @dev SECURITY: Only CAPTURED payments; sum shares = 10000; amount <= held - already split
     /// @dev MATH: amount = totalToSplit * bps / 10000; last recipient gets remainder (no dust)
-    function split(bytes32 paymentId, SplitShare[] calldata shares) external nonReentrant {
+    function split(
+        bytes32 paymentId,
+        address[] calldata recipients,
+        uint256[] calldata bps,
+        bytes32[] calldata metadata
+    ) external nonReentrant {
         // ---- VALIDATIONS ----
         if (paymentStatus[paymentId] != PaymentStatus.CAPTURED) revert NotCaptured();
-        if (shares.length == 0) revert InvalidSplitShares();
+        if (recipients.length == 0) revert InvalidSplitShares();
+        if (recipients.length != bps.length) revert InvalidSplitShares();
+        if (metadata.length != 0 && metadata.length != recipients.length) revert InvalidSplitShares();
 
         // Check split window if configured
         if (splitWindow > 0 && block.timestamp > capturedTimestamp[paymentId] + splitWindow) {
@@ -756,10 +695,10 @@ contract PaymentEscrow is ReentrancyGuard, Ownable {
 
         // Validate shares sum to 10000 bps and no zero bps
         uint256 sumBps = 0;
-        for (uint256 i = 0; i < shares.length; i++) {
-            if (shares[i].bps == 0) revert InvalidSplitShares();
-            if (shares[i].recipient == address(0)) revert ZeroAddress();
-            sumBps += shares[i].bps;
+        for (uint256 i = 0; i < recipients.length; i++) {
+            if (bps[i] == 0) revert InvalidSplitShares();
+            if (recipients[i] == address(0)) revert ZeroAddress();
+            sumBps += bps[i];
         }
         if (sumBps != 10_000) revert InvalidSplitShares();
 
@@ -767,50 +706,37 @@ contract PaymentEscrow is ReentrancyGuard, Ownable {
         uint256 availableToSplit = heldForMerchant[paymentId] - splitAmounts[paymentId];
         if (availableToSplit == 0) revert ZeroAmount();
 
-        // Validate we have enough held for all splits
-        // Since sumBps = 10000, this checks total <= available
-        // (Fee already paid on capture, so we split the merchant portion only)
-        // No explicit check needed - individual transfers will fail if not enough balance
+        // ---- EXECUTE SPLIT (library) ----
+        uint256[] memory amounts = SplitLib.executeSplit(
+            recipients,
+            bps,
+            availableToSplit,
+            heldForMerchant,
+            splitAmounts,
+            paymentId,
+            usdc,
+            splitWindow,
+            capturedTimestamp
+        );
 
-        // ---- STORE SHARES FOR RECEIPTS/INDEXING ----
-        // Copy from calldata to storage element by element (push to grow array)
-        SplitShare[] storage storedShares = splitShares[paymentId];
-        for (uint256 i = 0; i < shares.length; i++) {
-            storedShares.push(SplitShare(shares[i].recipient, shares[i].bps, shares[i].metadata));
+        // ---- STORE SPLIT SHARES FOR INDEXING/RECEIPTS ----
+        splitShares[paymentId] = new SplitShare[](recipients.length);
+        for (uint256 i = 0; i < recipients.length; i++) {
+            splitShares[paymentId][i] = SplitShare({
+                recipient: recipients[i], bps: bps[i], metadata: metadata.length > 0 ? metadata[i] : bytes32(0)
+            });
         }
 
-        // ---- CALCULATE AND DISTRIBUTE ----
-        // MATH: integer division rounds down, last recipient gets remainder
-        uint256 distributed = 0;
-        address[] memory recipients = new address[](shares.length);
-        uint256[] memory bpsArray = new uint256[](shares.length);
-        uint256[] memory amounts = new uint256[](shares.length);
-        bytes32[] memory metadata = new bytes32[](shares.length);
-
-        for (uint256 i = 0; i < shares.length; i++) {
-            recipients[i] = shares[i].recipient;
-            bpsArray[i] = shares[i].bps;
-            metadata[i] = shares[i].metadata;
-
-            uint256 amount;
-            if (i == shares.length - 1) {
-                // Last recipient gets remainder (no dust)
-                amount = availableToSplit - distributed;
-            } else {
-                // MATH: amount = total * bps / 10000 (rounds down)
-                amount = (availableToSplit * shares[i].bps) / 10_000;
-                distributed += amount;
+        // ---- PREPARE EVENT DATA ----
+        bytes32[] memory eventMetadata = new bytes32[](recipients.length);
+        if (metadata.length > 0) {
+            for (uint256 i = 0; i < recipients.length; i++) {
+                eventMetadata[i] = metadata[i];
             }
-
-            amounts[i] = amount;
-            splitAmounts[paymentId] += amount;
-
-            // Transfer immediately (CEI: state already updated)
-            usdc.safeTransfer(shares[i].recipient, amount);
         }
 
         // ---- EMIT EVENT ----
-        emit PaymentSplit(paymentId, recipients, bpsArray, amounts, metadata, availableToSplit);
+        emit PaymentSplit(paymentId, recipients, bps, amounts, eventMetadata, availableToSplit);
     }
 
     // ============ SPEND PERMISSION FUNCTIONS (S7) ============
@@ -831,6 +757,7 @@ contract PaymentEscrow is ReentrancyGuard, Ownable {
     /// @param start Start timestamp (>= block.timestamp)
     /// @param end Expiry timestamp (> start)
     /// @param salt Unique nonce to prevent replay
+    /// @return permissionId The ID used by storage, events, charges, and revocations
     /// @dev WHY external: payer self-approves (self-custody) or owner for custodial
     /// @dev WHY CEI: store permission BEFORE any external calls (none here, but pattern)
     /// @dev SECURITY: Validates allowance > 0, period > 0, start >= now, end > start, duration >= period
@@ -842,38 +769,22 @@ contract PaymentEscrow is ReentrancyGuard, Ownable {
         uint48 end,
         uint256 salt
     ) external returns (bytes32 permissionId) {
-        // Only payer (account) or owner can create
-        if (msg.sender != account && msg.sender != owner()) revert OnlySpender();
-
-        // Validations
-        if (allowance == 0) revert InvalidAllowance();
-        if (period == 0) revert InvalidPeriod();
-        if (start < block.timestamp) revert InvalidExpiry();
-        if (end <= start) revert InvalidExpiry();
-        if (end - start < period) revert DurationTooShort();
-
-        // Compute permissionId
-        permissionId = keccak256(abi.encode(account, address(this), address(usdc), allowance, period, start, end, salt));
-
-        // Check for duplicate
-        if (spendPermissions[permissionId].account != address(0)) revert InvalidAllowance(); // already exists
-
-        // Store permission
-        spendPermissions[permissionId] = SpendPermission({
-            account: account,
-            spender: address(this),
-            token: address(usdc),
-            allowance: allowance,
-            period: period,
-            start: start,
-            end: end,
-            salt: salt,
-            extraData: ""
-        });
-
-        // Initialize period tracking
-        chargedThisPeriod[permissionId] = 0;
-        lastChargeTimestamp[permissionId] = 0;
+        // LEARN: Solidity returns the final value of a named return variable.
+        // SECURITY: Use the stored permission's ID in the event and return value.
+        permissionId = SpendPermissionLib.createSpendPermission(
+            account,
+            address(usdc),
+            allowance,
+            period,
+            start,
+            end,
+            salt,
+            msg.sender,
+            owner(),
+            spendPermissions,
+            chargedThisPeriod,
+            lastChargeTimestamp
+        );
 
         emit SpendPermissionCreated(permissionId, account, address(this), address(usdc), allowance, period, start, end);
     }
@@ -890,88 +801,43 @@ contract PaymentEscrow is ReentrancyGuard, Ownable {
         external
         nonReentrant
     {
-        SpendPermission storage perm = spendPermissions[permissionId];
+        // Call library function for all validation and state updates
+        SpendPermissionLib.chargeOnSpendPermission(
+            permissionId,
+            receiver,
+            amount,
+            signature,
+            DOMAIN_SEPARATOR,
+            spendPermissions,
+            revoked,
+            chargedThisPeriod,
+            lastChargeTimestamp,
+            feeBps,
+            usdc,
+            feeReceiver
+        );
 
-        // Validations
-        if (perm.account == address(0)) revert PermissionNotFound();
-        if (revoked[permissionId]) revert PermissionRevoked();
-        if (block.timestamp >= perm.end) revert PermissionExpired();
-        if (block.timestamp < perm.start) revert NotInPeriod();
-        if (receiver == address(0)) revert InvalidReceiver();
-        if (amount == 0) revert ZeroAmount();
-        if (amount > perm.allowance) revert ExceedsPeriodAllowance();
-
-        // Calculate current period start
-        uint256 periodStart = perm.start + ((block.timestamp - perm.start) / perm.period) * perm.period;
-
-        // Check if we're in a new period (reset charged amount)
-        if (lastChargeTimestamp[permissionId] < periodStart) {
-            chargedThisPeriod[permissionId] = 0;
-            lastChargeTimestamp[permissionId] = periodStart;
-        }
-
-        // Check period allowance
-        if (chargedThisPeriod[permissionId] + amount > perm.allowance) revert ExceedsPeriodAllowance();
-
-        // Verify EIP-712 signature
-        bytes32 structHash = keccak256(abi.encode(CHARGE_TYPEHASH, permissionId, receiver, amount, periodStart));
-        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", DOMAIN_SEPARATOR, structHash));
-        address signer = ecrecover(digest, uint8(signature[64]), bytes32(signature[0:32]), bytes32(signature[32:64]));
-        if (signer != perm.account) revert InvalidSignature();
-
-        // Update state BEFORE transfer (checks-effects-interactions)
-        chargedThisPeriod[permissionId] += amount;
-
-        // Calculate fee
-        uint256 feeAmount = (amount * feeBps) / 10_000;
-        uint256 receiverAmount = amount - feeAmount;
-
-        // Transfer from payer (account) to escrow then distribute
-        usdc.safeTransferFrom(perm.account, address(this), amount);
-
-        // Distribute fee
-        if (feeAmount > 0) {
-            usdc.safeTransfer(feeReceiver, feeAmount);
-        }
-
-        // Transfer remainder to receiver
-        if (receiverAmount > 0) {
-            usdc.safeTransfer(receiver, receiverAmount);
-        }
-
-        emit SpendPermissionCharged(permissionId, perm.account, receiver, amount, periodStart);
+        emit SpendPermissionCharged(
+            permissionId,
+            spendPermissions[permissionId].account,
+            receiver,
+            amount,
+            SpendPermissionLib.computePeriodStart(
+                spendPermissions[permissionId].start, spendPermissions[permissionId].period, block.timestamp
+            )
+        );
     }
 
     /// @notice Revoke a spend permission (payer or owner only)
     /// @param permissionId The spend permission ID to revoke
     /// @dev WHY external: payer self-revokes (self-custody) or owner for custodial
     function revokeSpendPermission(bytes32 permissionId) external {
-        SpendPermission storage perm = spendPermissions[permissionId];
-        if (perm.account == address(0)) revert PermissionNotFound();
-        if (msg.sender != perm.account && msg.sender != owner()) revert OnlySpender();
-        if (revoked[permissionId]) revert PermissionRevoked();
+        SpendPermissionLib.revokeSpendPermission(permissionId, msg.sender, owner(), spendPermissions, revoked);
 
-        revoked[permissionId] = true;
         emit SpendPermissionRevoked(permissionId, msg.sender);
     }
 
-    // ============ x402 FIXED-PRICE (S10) ============
-
-    /// @notice EIP-3009 TransferWithAuthorization struct
-    /// @dev WHY exact match to ERC-3009 spec: interoperability with USDC and any ERC-3009 compatible token
-    /// @dev from = payer, to = recipient, value = amount, validAfter = start time, validBefore = deadline
-    /// @dev nonce = unique per authorization, v/r/s = ECDSA signature
-    struct TransferWithAuthorization {
-        address from;
-        address to;
-        uint256 value;
-        uint256 validAfter;
-        uint256 validBefore;
-        uint256 nonce;
-        uint8 v;
-        bytes32 r;
-        bytes32 s;
-    }
+    // ============ x402 (S10-11) ============
 
     /// @dev EIP-3009 domain separator (chain-specific)
     /// @dev WHY immutable: set once, never changes
@@ -992,6 +858,7 @@ contract PaymentEscrow is ReentrancyGuard, Ownable {
     /// @param nonce Unique nonce per authorization
     /// @return digest The keccak256 hash to verify against
     /// @dev WHY public view: reads immutable EIP3009_DOMAIN_SEPARATOR
+    /// @dev WHY external: called by X402Lib via `self.computeEIP3009Digest(...)`
     function computeEIP3009Digest(
         address from,
         address to,
@@ -1027,68 +894,57 @@ contract PaymentEscrow is ReentrancyGuard, Ownable {
         bytes calldata authorization,
         bytes calldata builderCode
     ) external nonReentrant returns (bool) {
-        // ---- VALIDATIONS ----
-        if (amount == 0) revert X402InvalidAmount();
-        if (payTo == address(0)) revert ZeroAddress();
-        if (payer == address(0)) revert ZeroAddress();
-        if (deadline <= block.timestamp) revert X402Expired(deadline);
-        if (usedPaymentIds[paymentId]) revert X402AlreadyUsed(paymentId);
+        // ---- VALIDATIONS (X402Lib) ----
+        X402Lib.validateCommonParams(amount, payTo, payer, deadline, paymentId, usedPaymentIds);
 
-        // Verify merchant is onboarded and active
-        // Note: We check MerchantRegistry separately; here we just verify payTo != address(0)
-        // In production, this would call MerchantRegistry.isActiveMerchant(payTo)
-        // For now, we require payTo to be non-zero and assume it's validated off-chain
-        // The indexer will reconcile against MerchantRegistry
+        // ---- DECODE & VALIDATE AUTHORIZATION (X402Lib) ----
+        X402Lib.TransferWithAuthorization memory auth = abi.decode(authorization, (X402Lib.TransferWithAuthorization));
+        X402Lib.validateAuthorizationExact(auth, payer, address(this), amount, deadline);
 
-        // ---- VERIFY EIP-3009 SIGNATURE ----
-        // Decode the authorization bytes (abi encoded TransferWithAuthorization)
-        // Expected format: abi.encode(from, to, value, validAfter, validBefore, nonce, v, r, s)
-        // We verify: from == payer, to == address(this), value == amount, validBefore == deadline
-        TransferWithAuthorization memory auth = abi.decode(authorization, (TransferWithAuthorization));
+        // ---- COMPUTE DIGEST (X402Lib) ----
+        bytes32 digest = X402Lib.computeEIP3009Digest(
+            EIP3009_DOMAIN_SEPARATOR,
+            EIP3009_TYPEHASH,
+            auth.from,
+            auth.to,
+            auth.value,
+            auth.validAfter,
+            auth.validBefore,
+            auth.nonce
+        );
 
-        if (auth.from != payer) revert X402InvalidSignature();
-        if (auth.to != address(this)) revert X402InvalidSignature();
-        if (auth.value != amount) revert X402InvalidSignature();
-        if (auth.validBefore != deadline) revert X402InvalidSignature();
-        if (auth.validAfter > block.timestamp) revert X402InvalidSignature(); // not yet valid
+        // ---- VERIFY SIGNATURE (X402Lib) (CEI: before marking used and transfers) ----
+        X402Lib.verifySignature(digest, auth, payer);
 
-        // Compute digest and recover signer
-        bytes32 digest =
-            computeEIP3009Digest(auth.from, auth.to, auth.value, auth.validAfter, auth.validBefore, auth.nonce);
-        address recovered = ecrecover(digest, auth.v, auth.r, auth.s);
-        if (recovered != payer) revert X402InvalidSignature();
-
-        // ---- MARK USED BEFORE TOKEN MOVEMENT (checks-effects-interactions) ----
-        usedPaymentIds[paymentId] = true;
+        // ---- MARK USED (X402Lib) (CEI) ----
+        X402Lib.markUsed(paymentId, usedPaymentIds);
 
         // ---- FEE CALCULATION ----
-        // MATH: fee = amount * feeBps / 10000 (integer division, rounds down)
         uint256 feeAmount = (amount * feeBps) / 10_000;
         uint256 netAmount = amount - feeAmount;
 
-        // ---- TRANSFER FROM PAYER TO ESCROW ----
-        // Call USDC's transferWithAuthorization with the verified signature
-        // This is the actual EIP-3009 flow: payer signed authorization, we submit it on-chain
-        bool success = usdc.transferWithAuthorization(
-            auth.from, auth.to, auth.value, auth.validAfter, auth.validBefore, auth.nonce, auth.v, auth.r, auth.s
+        // ---- CORE SETTLEMENT (X402Lib) ----
+        X402Lib._settleX402Core(
+            address(this),
+            auth,
+            usdc,
+            feeReceiver,
+            feeAmount,
+            netAmount,
+            0, // no refund for exact
+            heldForMerchant,
+            capturedAmounts,
+            capturedTimestamp,
+            authorizedReceiver,
+            paymentId,
+            payer,
+            payTo
         );
-        if (!success) revert X402TransferFailed();
 
-        // ---- DISTRIBUTE ----
-        // 1. Platform fee to feeReceiver (immediate)
-        if (feeAmount > 0) {
-            usdc.safeTransfer(feeReceiver, feeAmount);
-        }
-        // 2. Net amount held for merchant (like capture: held for refund window)
-        heldForMerchant[paymentId] = netAmount;
-        capturedAmounts[paymentId] = netAmount; // track as captured for reconciliation
-        capturedTimestamp[paymentId] = block.timestamp;
+        // ---- UPDATE PAYMENT STATUS ----
         paymentStatus[paymentId] = PaymentStatus.CAPTURED;
-        // Store payTo for releaseX402
-        authorizedReceiver[paymentId] = payTo;
 
-        // ---- MINT SOULBOUND RECEIPT ----
-        // Create minimal metadata for receipt
+        // ---- MINT RECEIPT ----
         bytes32 orderRef = keccak256(abi.encode("x402", paymentId));
         bytes memory metadata = abi.encode("x402", paymentId);
         receiptContract.mintReceipt(payer, payTo, netAmount, paymentId, orderRef, metadata);
@@ -1128,63 +984,57 @@ contract PaymentEscrow is ReentrancyGuard, Ownable {
         // ---- VALIDATIONS ----
         if (maxAmount == 0) revert X402InvalidAmount();
         if (actualAmount > maxAmount) revert X402UptoExceedsMax(actualAmount, maxAmount);
-        if (payTo == address(0)) revert ZeroAddress();
-        if (payer == address(0)) revert ZeroAddress();
-        if (deadline <= block.timestamp) revert X402Expired(deadline);
-        if (usedPaymentIds[paymentId]) revert X402AlreadyUsed(paymentId);
+        X402Lib.validateCommonParams(maxAmount, payTo, payer, deadline, paymentId, usedPaymentIds);
 
-        // ---- VERIFY EIP-3009 SIGNATURE ----
-        // The authorization was created with value = maxAmount
-        TransferWithAuthorization memory auth = abi.decode(authorization, (TransferWithAuthorization));
+        // ---- DECODE & VALIDATE AUTHORIZATION (X402Lib) ----
+        X402Lib.TransferWithAuthorization memory auth = abi.decode(authorization, (X402Lib.TransferWithAuthorization));
+        X402Lib.validateAuthorizationUpto(auth, payer, address(this), maxAmount, deadline);
 
-        if (auth.from != payer) revert X402InvalidSignature();
-        if (auth.to != address(this)) revert X402InvalidSignature();
-        if (auth.value != maxAmount) revert X402InvalidSignature();
-        if (auth.validBefore != deadline) revert X402InvalidSignature();
-        if (auth.validAfter > block.timestamp) revert X402InvalidSignature(); // not yet valid
+        // ---- COMPUTE DIGEST (X402Lib) ----
+        bytes32 digest = X402Lib.computeEIP3009Digest(
+            EIP3009_DOMAIN_SEPARATOR,
+            EIP3009_TYPEHASH,
+            auth.from,
+            auth.to,
+            auth.value,
+            auth.validAfter,
+            auth.validBefore,
+            auth.nonce
+        );
 
-        // Compute digest and recover signer (using maxAmount as value)
-        bytes32 digest =
-            computeEIP3009Digest(auth.from, auth.to, auth.value, auth.validAfter, auth.validBefore, auth.nonce);
-        address recovered = ecrecover(digest, auth.v, auth.r, auth.s);
-        if (recovered != payer) revert X402InvalidSignature();
+        // ---- VERIFY SIGNATURE (X402Lib) (CEI: before marking used and transfers) ----
+        X402Lib.verifySignature(digest, auth, payer);
 
-        // ---- MARK USED BEFORE TOKEN MOVEMENT (checks-effects-interactions) ----
-        usedPaymentIds[paymentId] = true;
+        // ---- MARK USED (X402Lib) (CEI) ----
+        X402Lib.markUsed(paymentId, usedPaymentIds);
 
         // ---- FEE CALCULATION (on actualAmount, not maxAmount) ----
-        // MATH: fee = actualAmount * feeBps / 10000 (integer division, rounds down)
         uint256 feeAmount = (actualAmount * feeBps) / 10_000;
         uint256 netAmount = actualAmount - feeAmount;
         uint256 refundAmount = maxAmount - actualAmount;
 
-        // ---- TRANSFER FROM PAYER TO ESCROW (pulls maxAmount) ----
-        // Call USDC's transferWithAuthorization with the verified signature
-        bool success = usdc.transferWithAuthorization(
-            auth.from, auth.to, auth.value, auth.validAfter, auth.validBefore, auth.nonce, auth.v, auth.r, auth.s
+        // ---- CORE SETTLEMENT (X402Lib) ----
+        X402Lib._settleX402Core(
+            address(this),
+            auth,
+            usdc,
+            feeReceiver,
+            feeAmount,
+            netAmount,
+            refundAmount,
+            heldForMerchant,
+            capturedAmounts,
+            capturedTimestamp,
+            authorizedReceiver,
+            paymentId,
+            payer,
+            payTo
         );
-        if (!success) revert X402TransferFailed();
 
-        // ---- DISTRIBUTE ----
-        // 1. Platform fee to feeReceiver (immediate, on actualAmount)
-        if (feeAmount > 0) {
-            usdc.safeTransfer(feeReceiver, feeAmount);
-        }
-        // 2. Refund excess to payer (if actual < max)
-        // safeTransfer reverts on failure, so no need for explicit check
-        if (refundAmount > 0) {
-            usdc.safeTransfer(payer, refundAmount);
-        }
-        // 3. Net amount held for merchant (like capture: held for refund window)
-        heldForMerchant[paymentId] = netAmount;
-        capturedAmounts[paymentId] = netAmount; // track as captured for reconciliation
-        capturedTimestamp[paymentId] = block.timestamp;
+        // ---- UPDATE PAYMENT STATUS ----
         paymentStatus[paymentId] = PaymentStatus.CAPTURED;
-        // Store payTo for releaseX402
-        authorizedReceiver[paymentId] = payTo;
 
-        // ---- MINT SOULBOUND RECEIPT ----
-        // Create minimal metadata for receipt
+        // ---- MINT RECEIPT ----
         bytes32 orderRef = keccak256(abi.encode("x402-upto", paymentId));
         bytes memory metadata = abi.encode("x402-upto", paymentId);
         receiptContract.mintReceipt(payer, payTo, netAmount, paymentId, orderRef, metadata);
@@ -1199,20 +1049,17 @@ contract PaymentEscrow is ReentrancyGuard, Ownable {
     /// @param paymentId The x402 payment ID
     /// @dev WHY same pattern as release(): releases netAmount to payTo after refund window
     /// @dev WHY permissionless: anyone can trigger after window expires
+    /// @dev WHY CEI: check status and held amount before calling library
     function releaseX402(bytes32 paymentId) external nonReentrant {
-        // Validations
-        if (paymentStatus[paymentId] != PaymentStatus.CAPTURED) revert NotCaptured();
-        if (block.timestamp <= capturedTimestamp[paymentId] + refundWindow) revert RefundWindowExpired();
-        if (heldForMerchant[paymentId] == 0) revert ZeroAmount();
-
-        uint256 amount = heldForMerchant[paymentId];
-        address payTo = authorizedReceiver[paymentId]; // payTo stored as authorizedReceiver
-
-        // Update state BEFORE transfer
-        heldForMerchant[paymentId] = 0;
-
-        // Transfer to merchant
-        usdc.safeTransfer(payTo, amount);
+        (uint256 amount, address payTo) = X402Lib.releaseX402(
+            paymentId,
+            uint8(paymentStatus[paymentId]),
+            heldForMerchant,
+            capturedTimestamp,
+            authorizedReceiver,
+            usdc,
+            refundWindow
+        );
 
         // Emit event (reuse PaymentCaptured with 0 fee)
         emit PaymentCaptured(paymentId, payTo, amount, 0);
@@ -1231,7 +1078,7 @@ contract PaymentEscrow is ReentrancyGuard, Ownable {
         // ---- VALIDATIONS ----
         if (recipients.length != amounts.length) revert InvalidBatchLength();
         if (recipients.length == 0) revert InvalidBatchLength();
-        if (recipients.length > MAX_BATCH_SIZE) revert BatchSizeExceeded();
+        if (recipients.length > SplitLib.MAX_BATCH_SIZE) revert BatchSizeExceeded();
 
         // Check contract balance first
         uint256 totalAmount = 0;
@@ -1243,10 +1090,8 @@ contract PaymentEscrow is ReentrancyGuard, Ownable {
 
         if (usdc.balanceOf(address(this)) < totalAmount) revert InsufficientBalance();
 
-        // ---- EXECUTE PAYOUTS (CEI: state is just balance, updated by transfer) ----
-        for (uint256 i = 0; i < recipients.length; i++) {
-            usdc.safeTransfer(recipients[i], amounts[i]);
-        }
+        // ---- EXECUTE PAYOUTS (library) ----
+        totalAmount = SplitLib.executePayout(recipients, amounts, usdc, address(this));
 
         // ---- EMIT EVENT ----
         emit BatchPayout(msg.sender, recipients, amounts, totalAmount);
@@ -1257,7 +1102,7 @@ contract PaymentEscrow is ReentrancyGuard, Ownable {
     /// @dev Hash PaymentInfo to unique paymentId
     /// @dev WHY keccak256(abi.encode): deterministic, collision-resistant
     /// @dev WHY public: allows off-chain and test verification of paymentId
-    function hashPaymentInfo(PaymentInfo calldata info) public pure returns (bytes32) {
+    function hashPaymentInfo(CoreLib.PaymentInfo calldata info) public pure returns (bytes32) {
         return keccak256(abi.encode(info.receiver, info.amount, info.maxFeeBps, info.expiry, info.nonce, info.payer));
     }
 }
