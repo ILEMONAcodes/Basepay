@@ -1898,19 +1898,19 @@ contract PaymentEscrowTest is Test {
         // Create with end in future, then warp past it
         // Use testSigner who has known private key
         // Period = 1 hour, start = now, end = 2 hours from now (duration >= period)
+        uint48 start = uint48(vm.getBlockTimestamp());
+        uint48 end = start + 2 hours;
         vm.prank(testSigner);
-        bytes32 permissionId = escrow.createSpendPermission(
-            testSigner, 100_000_000, 1 hours, uint48(block.timestamp), uint48(block.timestamp + 2 hours), 21
-        );
+        bytes32 permissionId = escrow.createSpendPermission(testSigner, 100_000_000, 1 hours, start, end, 21);
 
         usdc.mint(testSigner, 1_000_000);
         vm.prank(testSigner);
         usdc.approve(address(escrow), type(uint256).max);
 
         // Warp past the permission end
-        vm.warp(block.timestamp + 3 hours);
+        vm.warp(uint256(end) + 1 hours);
 
-        bytes memory sig = _makeChargeSignature(permissionId, receiver, 1_000_000, block.timestamp);
+        bytes memory sig = _makeChargeSignature(permissionId, receiver, 1_000_000, _calcPeriodStart(start, 1 hours));
 
         vm.prank(operator);
         vm.expectRevert(PaymentEscrow.PermissionExpired.selector);
@@ -2112,8 +2112,8 @@ contract PaymentEscrowTest is Test {
         // Test period boundary calculations
         uint160 allowance = 100_000_000;
         uint48 period = 24 hours;
-        uint48 start = uint48(block.timestamp);
-        uint48 end = uint48(block.timestamp + 10 days);
+        uint48 start = uint48(vm.getBlockTimestamp());
+        uint48 end = start + 10 days;
         uint256 salt = 100;
 
         vm.prank(testSigner);
@@ -2124,9 +2124,9 @@ contract PaymentEscrowTest is Test {
         usdc.approve(address(escrow), type(uint256).max);
 
         // Charge at exact period boundary
-        vm.warp(block.timestamp + 24 hours); // exactly 1 period later
-        uint256 periodStart = start + ((block.timestamp - start) / period) * period;
-        assertEq(periodStart, start + period); // should be exactly periodStart + period
+        vm.warp(uint256(start) + period);
+        uint256 periodStart = _calcPeriodStart(start, period);
+        assertEq(periodStart, uint256(start) + period);
 
         uint256 amount = 50_000_000;
         bytes memory sig = _makeChargeSignature(permissionId, receiver, amount, periodStart);
@@ -2146,8 +2146,9 @@ contract PaymentEscrowTest is Test {
     function testSpendPermission_FullLifecycle_Period1And2() public {
         uint160 allowance = 100_000_000;
         uint48 period = 30 days;
-        uint48 start = uint48(block.timestamp);
-        uint48 end = uint48(block.timestamp + 365 days);
+        // WHY use the cheatcode: via-IR can reuse or recompute block.timestamp across vm.warp.
+        uint48 start = uint48(vm.getBlockTimestamp());
+        uint48 end = start + 365 days;
         uint256 salt = 200;
 
         vm.prank(testSigner);
@@ -2159,15 +2160,16 @@ contract PaymentEscrowTest is Test {
 
         // Period 1: 40 USDC
         uint256 amount1 = 40_000_000;
-        uint256 periodStart1 = block.timestamp;
+        uint256 periodStart1 = start;
         bytes memory sig1 = _makeChargeSignature(permissionId, receiver, amount1, periodStart1);
         vm.prank(operator);
         escrow.chargeOnSpendPermission(permissionId, receiver, amount1, sig1);
 
         // Period 2: warp to next period
-        vm.warp(block.timestamp + 30 days + 1);
+        vm.warp(uint256(start) + period + 1);
         uint256 amount2 = 60_000_000;
         uint256 periodStart2 = _calcPeriodStart(start, period);
+        assertEq(periodStart2, uint256(start) + period);
         bytes memory sig2 = _makeChargeSignature(permissionId, seller1, amount2, periodStart2);
         vm.prank(operator);
         escrow.chargeOnSpendPermission(permissionId, seller1, amount2, sig2);
