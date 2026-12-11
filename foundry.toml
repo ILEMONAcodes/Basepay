@@ -3,6 +3,9 @@ src = "src"
 out = "out"
 libs = ["lib"]
 solc_version = "0.8.24"
+# The IR pipeline handles PaymentEscrow's stack usage. Optimization reduces deployed bytecode size.
+via_ir = true
+optimizer = true
 
 # Fuzz runs: 10000 for invariant/split math tests (set per test with `vm.assume` or in test)
 # Default is 256; override in specific tests via `forge test --fuzz-runs 10000`
