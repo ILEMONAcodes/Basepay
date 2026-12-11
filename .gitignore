@@ -15,3 +15,10 @@ out/
 .env
 .env.*
 !.env.example
+
+# Indexer build artifacts & deps
+indexer/dist/
+indexer/node_modules/
+
+# macOS
+.DS_Store
