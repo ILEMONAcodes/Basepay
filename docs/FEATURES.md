@@ -11,7 +11,7 @@
 | P1-07 | Recurring charges (spend permission) | PaymentEscrow.createSpendPermission/chargeOnSpendPermission/revokeSpendPermission (EIP-712, period tracking) | PaymentEscrow.t.sol (16 tests) | Subscriptions | S7 | ✅ |
 | P1-08 | Event watcher: confirmations, backfill, idempotent | indexer/src/fetch.ts, process.ts (viem getLogs, 12 confirmations, reorg handling, idempotent upserts) | Manual integration test | Admin: watcher status | S9 | ✅ |
 | P1-09 | Reconciliation report | indexer/src/reconcile.ts (per-merchant daily aggregation, JSON+CSV output, discrepancy flagging) | Manual integration test | Reports | S9 | ✅ |
-| P1-10 | x402 API: fixed price then usage-based | PaymentEscrow.settleX402Exact/releaseX402 (EIP-3009, exact scheme) | PaymentEscrow.t.sol (12 x402 tests) | API demo page | S10 | ✅ |
+| P1-10 | x402 API: fixed price then usage-based | PaymentEscrow.settleX402Exact/settleX402Upto/releaseX402 (EIP-3009, exact + upto schemes) | PaymentEscrow.t.sol (23 x402 tests) | API demo page | S10-11 | ✅ |
 | P1-11 | Buyer agent script within spend limits | | | CLI log / UI | S14 | ⬜ |
 | P1-12 | Soulbound purchase receipt (unit + fuzz) | PurchaseReceipt.mintReceipt/burnReceipt/tokenURI/getReceipt/getPayerReceipts (ERC-721 soulbound, Base64 URI) | PurchaseReceipt.t.sol (12 tests: mint, soulbound enforcement, tokenURI, getters, fuzz) + PaymentEscrow.t.sol (4 integration tests) | My receipts | S8 | ✅ |
 | P1-13 | Builder Codes attribution | | | n/a (tx proof) | S15 | ⬜ |
