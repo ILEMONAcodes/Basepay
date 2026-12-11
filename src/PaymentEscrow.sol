@@ -959,8 +959,9 @@ contract PaymentEscrow is ReentrancyGuard, Ownable {
 
     /// @dev EIP-3009 typehash for TransferWithAuthorization
     /// @dev WHY constant: never changes, matches ERC-3009 spec exactly
-    bytes32 public constant EIP3009_TYPEHASH =
-        keccak256("TransferWithAuthorization(address from,address to,uint256 value,uint256 validAfter,uint256 validBefore,uint256 nonce)");
+    bytes32 public constant EIP3009_TYPEHASH = keccak256(
+        "TransferWithAuthorization(address from,address to,uint256 value,uint256 validAfter,uint256 validBefore,uint256 nonce)"
+    );
 
     /// @notice Compute EIP-3009 digest for signature verification
     /// @param from Payer address
@@ -1032,7 +1033,8 @@ contract PaymentEscrow is ReentrancyGuard, Ownable {
         if (auth.validAfter > block.timestamp) revert X402InvalidSignature(); // not yet valid
 
         // Compute digest and recover signer
-        bytes32 digest = computeEIP3009Digest(auth.from, auth.to, auth.value, auth.validAfter, auth.validBefore, auth.nonce);
+        bytes32 digest =
+            computeEIP3009Digest(auth.from, auth.to, auth.value, auth.validAfter, auth.validBefore, auth.nonce);
         address recovered = ecrecover(digest, auth.v, auth.r, auth.s);
         if (recovered != payer) revert X402InvalidSignature();
 
@@ -1048,15 +1050,7 @@ contract PaymentEscrow is ReentrancyGuard, Ownable {
         // Call USDC's transferWithAuthorization with the verified signature
         // This is the actual EIP-3009 flow: payer signed authorization, we submit it on-chain
         bool success = usdc.transferWithAuthorization(
-            auth.from,
-            auth.to,
-            auth.value,
-            auth.validAfter,
-            auth.validBefore,
-            auth.nonce,
-            auth.v,
-            auth.r,
-            auth.s
+            auth.from, auth.to, auth.value, auth.validAfter, auth.validBefore, auth.nonce, auth.v, auth.r, auth.s
         );
         if (!success) revert X402TransferFailed();
 
