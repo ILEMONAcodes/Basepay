@@ -1796,8 +1796,8 @@ contract PaymentEscrowTest is Test {
         // Create permission with short period for testing
         uint160 allowance = 100_000_000; // 100 USDC
         uint48 period = 1 hours; // 1 hour period
-        uint48 start = uint48(block.timestamp);
-        uint48 end = uint48(block.timestamp + 10 days);
+        uint48 start = uint48(vm.getBlockTimestamp());
+        uint48 end = uint48(vm.getBlockTimestamp() + 10 days);
         uint256 salt = 12;
 
         vm.prank(testSigner);
@@ -1809,7 +1809,7 @@ contract PaymentEscrowTest is Test {
 
         // Charge in first period
         uint256 amount1 = 80_000_000;
-        uint256 periodStart1 = block.timestamp;
+        uint256 periodStart1 = vm.getBlockTimestamp();
         bytes memory sig1 = _makeChargeSignature(permissionId, receiver, amount1, periodStart1);
         vm.prank(operator);
         escrow.chargeOnSpendPermission(permissionId, receiver, amount1, sig1);
@@ -1817,11 +1817,11 @@ contract PaymentEscrowTest is Test {
         assertEq(escrow.chargedThisPeriod(permissionId), amount1);
 
         // Warp to next period
-        vm.warp(block.timestamp + 1 hours + 1);
+        vm.warp(vm.getBlockTimestamp() + 1 hours + 1);
 
         // Charge in second period - should reset
         uint256 amount2 = 50_000_000;
-        uint256 periodStart2 = start + ((block.timestamp - start) / period) * period;
+        uint256 periodStart2 = start + ((vm.getBlockTimestamp() - start) / period) * period;
         bytes memory sig2 = _makeChargeSignature(permissionId, seller1, amount2, periodStart2);
         vm.prank(operator);
         escrow.chargeOnSpendPermission(permissionId, seller1, amount2, sig2);
@@ -2103,7 +2103,7 @@ contract PaymentEscrowTest is Test {
     }
 
     function _calcPeriodStart(uint48 start, uint48 period) internal view returns (uint256) {
-        return start + ((block.timestamp - start) / period) * period;
+        return start + ((vm.getBlockTimestamp() - start) / period) * period;
     }
 
     // ---- Integration Tests ----
@@ -2144,8 +2144,8 @@ contract PaymentEscrowTest is Test {
     function testSpendPermission_FullLifecycle_Period3AndRevoke() public {
         uint160 allowance = 100_000_000;
         uint48 period = 30 days;
-        uint48 start = uint48(block.timestamp);
-        uint48 end = uint48(block.timestamp + 365 days);
+        uint48 start = uint48(vm.getBlockTimestamp());
+        uint48 end = uint48(vm.getBlockTimestamp() + 365 days);
         uint256 salt = 201;
 
         vm.prank(testSigner);
@@ -2161,11 +2161,11 @@ contract PaymentEscrowTest is Test {
             permissionId,
             receiver,
             40_000_000,
-            _makeChargeSignature(permissionId, receiver, 40_000_000, block.timestamp)
+            _makeChargeSignature(permissionId, receiver, 40_000_000, vm.getBlockTimestamp())
         );
 
         // Period 2
-        vm.warp(block.timestamp + 30 days + 1);
+        vm.warp(vm.getBlockTimestamp() + 30 days + 1);
         vm.prank(operator);
         escrow.chargeOnSpendPermission(
             permissionId,
@@ -2175,7 +2175,7 @@ contract PaymentEscrowTest is Test {
         );
 
         // Period 3
-        vm.warp(block.timestamp + 30 days + 1);
+        vm.warp(vm.getBlockTimestamp() + 30 days + 1);
         uint256 periodStart3 = _calcPeriodStart(start, period);
         bytes memory sig3 = _makeChargeSignature(permissionId, seller2, 30_000_000, periodStart3);
         vm.prank(operator);
@@ -2189,7 +2189,7 @@ contract PaymentEscrowTest is Test {
         escrow.revokeSpendPermission(permissionId);
 
         // Try to charge after revoke - should fail
-        vm.warp(block.timestamp + 1);
+        vm.warp(vm.getBlockTimestamp() + 1);
         uint256 periodStart4 = _calcPeriodStart(start, period);
         bytes memory sig4 = _makeChargeSignature(permissionId, seller3, 10_000_000, periodStart4);
         vm.prank(operator);
@@ -2314,7 +2314,7 @@ contract PaymentEscrowTest is Test {
 
     function testSettleX402Exact_Expired() public {
         uint256 amount = 1_000_000;
-        uint256 deadline = block.timestamp + 1 hours; // future deadline for signature
+        uint256 deadline = vm.getBlockTimestamp() + 1 hours; // future deadline for signature
         uint256 nonce = 4;
         address payTo = receiver;
         address x402Payer = testSigner;
@@ -2322,10 +2322,10 @@ contract PaymentEscrowTest is Test {
 
         usdc.mint(x402Payer, amount);
         bytes memory auth = _makeEIP3009Signature(
-            x402Payer, address(escrow), amount, block.timestamp, deadline, nonce, TEST_PRIVATE_KEY
+            x402Payer, address(escrow), amount, vm.getBlockTimestamp(), deadline, nonce, TEST_PRIVATE_KEY
         );
 
-        // Warp time past deadline
+        // WHY use the timestamp cheatcode above: optimized tests must preserve the signed deadline across warp.
         vm.warp(deadline + 1);
 
         vm.prank(operator);
@@ -2553,5 +2553,283 @@ contract PaymentEscrowTest is Test {
         bytes32 expectedDigest = keccak256(abi.encodePacked("\x19\x01", DOMAIN_SEPARATOR, structHash));
 
         assertEq(contractDigest, expectedDigest);
+    }
+
+    // ============ x402 USAGE-BASED TESTS (S11) ============
+
+    // Helper to compute x402 upto paymentId (uses maxAmount)
+    function _computeX402UptoPaymentId(
+        address _payer,
+        address _payTo,
+        uint256 _maxAmount,
+        uint256 _deadline,
+        uint256 _nonce
+    ) internal pure returns (bytes32) {
+        return keccak256(abi.encode(_payer, _payTo, _maxAmount, _deadline, _nonce));
+    }
+
+    function testSettleX402Upto_Success_ActualLessThanMax() public {
+        uint256 maxAmount = 1_000_000; // 1 USDC cap
+        uint256 actualAmount = 600_000; // 0.6 USDC actual usage
+        uint256 deadline = block.timestamp + 1 hours;
+        uint256 nonce = 15;
+        address payTo = receiver;
+        address x402Payer = testSigner;
+        bytes32 paymentId = _computeX402UptoPaymentId(x402Payer, payTo, maxAmount, deadline, nonce);
+
+        // testSigner already has 10M from setUp, no need to mint more
+
+        // Create authorization with value = maxAmount (1M)
+        bytes memory auth = _makeEIP3009Signature(
+            x402Payer, address(escrow), maxAmount, block.timestamp, deadline, nonce, TEST_PRIVATE_KEY
+        );
+
+        // Fee: 1% of actualAmount (600k) = 6,000
+        // Net: 600k - 6k = 594,000
+        // Refund: maxAmount - actualAmount = 400,000
+
+        vm.prank(operator);
+        vm.expectEmit(true, true, true, true);
+        emit PaymentEscrow.X402UptoSettled(paymentId, x402Payer, payTo, maxAmount, actualAmount, 6_000, 594_000, "");
+
+        escrow.settleX402Upto(paymentId, x402Payer, payTo, maxAmount, actualAmount, deadline, auth, "");
+
+        // Verify state
+        assertTrue(escrow.usedPaymentIds(paymentId));
+        assertEq(uint8(escrow.paymentStatus(paymentId)), uint8(PaymentEscrow.PaymentStatus.CAPTURED));
+        assertEq(escrow.capturedAmounts(paymentId), 594_000);
+        assertEq(escrow.heldForMerchant(paymentId), 594_000);
+
+        // Verify fee receiver got fee (1% of actual = 6,000)
+        assertEq(usdc.balanceOf(feeReceiver), 6_000);
+
+        // Verify payer got refund (max - actual = 400,000)
+        // Started with 10M, paid 1M (max), got back 400k refund = net 9.4M
+        assertEq(usdc.balanceOf(x402Payer), 9_400_000);
+    }
+
+    function testSettleX402Upto_Success_ActualEqualsMax() public {
+        uint256 maxAmount = 1_000_000;
+        uint256 actualAmount = 1_000_000; // actual == max, no refund
+        uint256 deadline = block.timestamp + 1 hours;
+        uint256 nonce = 16;
+        address payTo = receiver;
+        address x402Payer = testSigner;
+        bytes32 paymentId = _computeX402UptoPaymentId(x402Payer, payTo, maxAmount, deadline, nonce);
+
+        bytes memory auth = _makeEIP3009Signature(
+            x402Payer, address(escrow), maxAmount, block.timestamp, deadline, nonce, TEST_PRIVATE_KEY
+        );
+
+        // Fee: 1% of 1M = 10,000
+        // Net: 1M - 10k = 990,000
+        // Refund: 0
+
+        vm.prank(operator);
+        vm.expectEmit(true, true, true, true);
+        emit PaymentEscrow.X402UptoSettled(paymentId, x402Payer, payTo, maxAmount, actualAmount, 10_000, 990_000, "");
+
+        escrow.settleX402Upto(paymentId, x402Payer, payTo, maxAmount, actualAmount, deadline, auth, "");
+
+        assertTrue(escrow.usedPaymentIds(paymentId));
+        assertEq(escrow.heldForMerchant(paymentId), 990_000);
+        assertEq(usdc.balanceOf(feeReceiver), 10_000);
+        // No refund, payer balance = 10M - 1M = 9M
+        assertEq(usdc.balanceOf(x402Payer), 9_000_000);
+    }
+
+    function testSettleX402Upto_Revert_ExceedsMax() public {
+        uint256 maxAmount = 1_000_000;
+        uint256 actualAmount = 1_500_000; // exceeds max
+        uint256 deadline = block.timestamp + 1 hours;
+        uint256 nonce = 17;
+        address payTo = receiver;
+        address x402Payer = testSigner;
+        bytes32 paymentId = _computeX402UptoPaymentId(x402Payer, payTo, maxAmount, deadline, nonce);
+
+        bytes memory auth = _makeEIP3009Signature(
+            x402Payer, address(escrow), maxAmount, block.timestamp, deadline, nonce, TEST_PRIVATE_KEY
+        );
+
+        vm.prank(operator);
+        vm.expectRevert(abi.encodeWithSelector(PaymentEscrow.X402UptoExceedsMax.selector, actualAmount, maxAmount));
+        escrow.settleX402Upto(paymentId, x402Payer, payTo, maxAmount, actualAmount, deadline, auth, "");
+    }
+
+    function testSettleX402Upto_ReplayAttack() public {
+        uint256 maxAmount = 1_000_000;
+        uint256 actualAmount = 500_000;
+        uint256 deadline = block.timestamp + 1 hours;
+        uint256 nonce = 18;
+        address payTo = receiver;
+        address x402Payer = testSigner;
+        bytes32 paymentId = _computeX402UptoPaymentId(x402Payer, payTo, maxAmount, deadline, nonce);
+
+        bytes memory auth = _makeEIP3009Signature(
+            x402Payer, address(escrow), maxAmount, block.timestamp, deadline, nonce, TEST_PRIVATE_KEY
+        );
+
+        // First settlement succeeds
+        vm.prank(operator);
+        escrow.settleX402Upto(paymentId, x402Payer, payTo, maxAmount, actualAmount, deadline, auth, "");
+
+        // Second settlement with same paymentId should revert
+        vm.prank(operator);
+        vm.expectRevert(abi.encodeWithSelector(PaymentEscrow.X402AlreadyUsed.selector, paymentId));
+        escrow.settleX402Upto(paymentId, x402Payer, payTo, maxAmount, actualAmount, deadline, auth, "");
+    }
+
+    function testSettleX402Upto_Expired() public {
+        uint256 maxAmount = 1_000_000;
+        uint256 actualAmount = 500_000;
+        uint256 deadline = vm.getBlockTimestamp() + 1 hours;
+        uint256 nonce = 19;
+        address payTo = receiver;
+        address x402Payer = testSigner;
+        bytes32 paymentId = _computeX402UptoPaymentId(x402Payer, payTo, maxAmount, deadline, nonce);
+
+        bytes memory auth = _makeEIP3009Signature(
+            x402Payer, address(escrow), maxAmount, vm.getBlockTimestamp(), deadline, nonce, TEST_PRIVATE_KEY
+        );
+
+        // WHY use the timestamp cheatcode above: optimized tests must preserve the signed deadline across warp.
+        vm.warp(deadline + 1);
+
+        vm.prank(operator);
+        vm.expectRevert(abi.encodeWithSelector(PaymentEscrow.X402Expired.selector, deadline));
+        escrow.settleX402Upto(paymentId, x402Payer, payTo, maxAmount, actualAmount, deadline, auth, "");
+    }
+
+    function testSettleX402Upto_InvalidSignature_WrongSigner() public {
+        uint256 maxAmount = 1_000_000;
+        uint256 actualAmount = 500_000;
+        uint256 deadline = block.timestamp + 1 hours;
+        uint256 nonce = 20;
+        address payTo = receiver;
+        address x402Payer = testSigner;
+        bytes32 paymentId = _computeX402UptoPaymentId(x402Payer, payTo, maxAmount, deadline, nonce);
+
+        // Sign with stranger's key
+        bytes memory auth = _makeEIP3009Signature(
+            x402Payer, address(escrow), maxAmount, block.timestamp, deadline, nonce, STRANGER_PRIVATE_KEY
+        );
+
+        vm.prank(operator);
+        vm.expectRevert(PaymentEscrow.X402InvalidSignature.selector);
+        escrow.settleX402Upto(paymentId, x402Payer, payTo, maxAmount, actualAmount, deadline, auth, "");
+    }
+
+    function testSettleX402Upto_InvalidSignature_WrongValue() public {
+        uint256 maxAmount = 1_000_000;
+        uint256 actualAmount = 500_000;
+        uint256 deadline = block.timestamp + 1 hours;
+        uint256 nonce = 21;
+        address payTo = receiver;
+        address x402Payer = testSigner;
+        bytes32 paymentId = _computeX402UptoPaymentId(x402Payer, payTo, maxAmount, deadline, nonce);
+
+        // Authorization has different value (not maxAmount)
+        bytes memory auth = _makeEIP3009Signature(
+            x402Payer, address(escrow), maxAmount + 1, block.timestamp, deadline, nonce, TEST_PRIVATE_KEY
+        );
+
+        vm.prank(operator);
+        vm.expectRevert(PaymentEscrow.X402InvalidSignature.selector);
+        escrow.settleX402Upto(paymentId, x402Payer, payTo, maxAmount, actualAmount, deadline, auth, "");
+    }
+
+    function testSettleX402Upto_FeeOnActualNotMax() public {
+        // Verify fee is calculated on actualAmount, not maxAmount
+        uint256 maxAmount = 1_000_000; // cap 1 USDC
+        uint256 actualAmount = 200_000; // only used 0.2 USDC
+        uint256 deadline = block.timestamp + 1 hours;
+        uint256 nonce = 22;
+        address payTo = receiver;
+        address x402Payer = testSigner;
+        bytes32 paymentId = _computeX402UptoPaymentId(x402Payer, payTo, maxAmount, deadline, nonce);
+
+        bytes memory auth = _makeEIP3009Signature(
+            x402Payer, address(escrow), maxAmount, block.timestamp, deadline, nonce, TEST_PRIVATE_KEY
+        );
+
+        // Fee = 1% of 200,000 = 2,000 (NOT 1% of 1,000,000 = 10,000)
+        // Net = 200,000 - 2,000 = 198,000
+        // Refund = 1,000,000 - 200,000 = 800,000
+
+        vm.prank(operator);
+        vm.expectEmit(true, true, true, true);
+        emit PaymentEscrow.X402UptoSettled(paymentId, x402Payer, payTo, maxAmount, actualAmount, 2_000, 198_000, "");
+
+        escrow.settleX402Upto(paymentId, x402Payer, payTo, maxAmount, actualAmount, deadline, auth, "");
+
+        assertEq(usdc.balanceOf(feeReceiver), 2_000);
+        assertEq(escrow.heldForMerchant(paymentId), 198_000);
+        // Payer: started 10M, paid 1M max, got 800k refund = 9.8M
+        assertEq(usdc.balanceOf(x402Payer), 9_800_000);
+    }
+
+    function testSettleX402Upto_RefundToPayer() public {
+        uint256 maxAmount = 500_000;
+        uint256 actualAmount = 100_000;
+        uint256 deadline = block.timestamp + 1 hours;
+        uint256 nonce = 23;
+        address payTo = receiver;
+        address x402Payer = testSigner;
+        bytes32 paymentId = _computeX402UptoPaymentId(x402Payer, payTo, maxAmount, deadline, nonce);
+
+        bytes memory auth = _makeEIP3009Signature(
+            x402Payer, address(escrow), maxAmount, block.timestamp, deadline, nonce, TEST_PRIVATE_KEY
+        );
+
+        uint256 payerBalanceBefore = usdc.balanceOf(x402Payer);
+
+        vm.prank(operator);
+        escrow.settleX402Upto(paymentId, x402Payer, payTo, maxAmount, actualAmount, deadline, auth, "");
+
+        // Refund = maxAmount - actualAmount = 400,000
+        // Payer net: paid maxAmount (500k), got refund (400k) = net 100k (actualAmount)
+        // Fee (1% of actualAmount = 1,000) comes from escrow's share, not additional from payer
+        assertEq(usdc.balanceOf(x402Payer), payerBalanceBefore - actualAmount); // 10M - 100k = 9.9M
+    }
+
+    function testSettleX402Upto_EventEmitted() public {
+        uint256 maxAmount = 1_000_000;
+        uint256 actualAmount = 500_000;
+        uint256 deadline = block.timestamp + 1 hours;
+        uint256 nonce = 24;
+        address payTo = receiver;
+        address x402Payer = testSigner;
+        bytes32 paymentId = _computeX402UptoPaymentId(x402Payer, payTo, maxAmount, deadline, nonce);
+        bytes memory builderCode = abi.encode("builder123");
+
+        bytes memory auth = _makeEIP3009Signature(
+            x402Payer, address(escrow), maxAmount, block.timestamp, deadline, nonce, TEST_PRIVATE_KEY
+        );
+
+        vm.prank(operator);
+        vm.expectEmit(true, true, true, true);
+        emit PaymentEscrow.X402UptoSettled(
+            paymentId, x402Payer, payTo, maxAmount, actualAmount, 5_000, 495_000, builderCode
+        );
+
+        escrow.settleX402Upto(paymentId, x402Payer, payTo, maxAmount, actualAmount, deadline, auth, builderCode);
+    }
+
+    function testSettleX402Upto_ZeroAmount() public {
+        uint256 maxAmount = 0;
+        uint256 actualAmount = 0;
+        uint256 deadline = block.timestamp + 1 hours;
+        uint256 nonce = 25;
+        address payTo = receiver;
+        address x402Payer = testSigner;
+        bytes32 paymentId = _computeX402UptoPaymentId(x402Payer, payTo, maxAmount, deadline, nonce);
+
+        bytes memory auth = _makeEIP3009Signature(
+            x402Payer, address(escrow), maxAmount, block.timestamp, deadline, nonce, TEST_PRIVATE_KEY
+        );
+
+        vm.prank(operator);
+        vm.expectRevert(PaymentEscrow.X402InvalidAmount.selector);
+        escrow.settleX402Upto(paymentId, x402Payer, payTo, maxAmount, actualAmount, deadline, auth, "");
     }
 }
