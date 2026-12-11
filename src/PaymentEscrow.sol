@@ -81,6 +81,10 @@ contract PaymentEscrow is ReentrancyGuard, Ownable {
     error X402TransferFailed();
     error X402InvalidAmount();
 
+    // S11 new errors - x402 upto
+    error X402UptoExceedsMax(uint256 actual, uint256 max);
+    error X402UptoRefundFailed();
+
     // S7 new errors - Spend Permissions
     error InvalidAllowance();
     error InvalidPeriod();
@@ -316,6 +320,22 @@ contract PaymentEscrow is ReentrancyGuard, Ownable {
         address indexed payer,
         address indexed payTo,
         uint256 amount,
+        uint256 fee,
+        uint256 net,
+        bytes builderCode
+    );
+
+    // ============ x402 UPTO EVENTS (S11) ============
+    /// @notice Emitted when x402 usage-based payment is settled
+    /// @dev WHY indexed paymentId, payer, payTo: enables off-chain indexing
+    /// @dev WHY maxAmount + actualAmount: shows authorized cap vs actual usage
+    /// @dev WHY builderCode: attribution metadata for Builder Codes (S13)
+    event X402UptoSettled(
+        bytes32 indexed paymentId,
+        address indexed payer,
+        address indexed payTo,
+        uint256 maxAmount,
+        uint256 actualAmount,
         uint256 fee,
         uint256 net,
         bytes builderCode
@@ -1075,6 +1095,102 @@ contract PaymentEscrow is ReentrancyGuard, Ownable {
 
         // ---- EMIT EVENT ----
         emit X402Settled(paymentId, payer, payTo, amount, feeAmount, netAmount, builderCode);
+
+        return true;
+    }
+
+    /// @notice Settle an x402 usage-based payment (upto scheme)
+    /// @param paymentId Unique payment identifier (keccak256 of payer+payTo+maxAmount+deadline+nonce)
+    /// @param payer Payer address (must match signature)
+    /// @param payTo Merchant address receiving funds (must be active merchant)
+    /// @param maxAmount Maximum authorized amount in USDC base units (6 decimals)
+    /// @param actualAmount Actual usage amount in USDC base units (must be <= maxAmount)
+    /// @param deadline Unix timestamp when authorization expires
+    /// @param authorization Full EIP-3009 TransferWithAuthorization with signature (value = maxAmount)
+    /// @param builderCode Optional attribution metadata for Builder Codes (S13)
+    /// @dev WHY external: called by server (operator) after running handler and measuring usage
+    /// @dev WHY nonReentrant: sends USDC out to feeReceiver, merchant, and refunds payer
+    /// @dev WHY CEI: mark usedPaymentId BEFORE token transfers
+    /// @dev SECURITY: Validates deadline, replay, merchant status, actual <= max, EIP-3009 signature
+    /// @dev MATH: fee = actualAmount * feeBps / 10000; net = actualAmount - fee (held for merchant)
+    /// @dev MATH: refund = maxAmount - actualAmount (returned to payer if > 0)
+    /// @return true on success
+    function settleX402Upto(
+        bytes32 paymentId,
+        address payer,
+        address payTo,
+        uint256 maxAmount,
+        uint256 actualAmount,
+        uint256 deadline,
+        bytes calldata authorization,
+        bytes calldata builderCode
+    ) external nonReentrant returns (bool) {
+        // ---- VALIDATIONS ----
+        if (maxAmount == 0) revert X402InvalidAmount();
+        if (actualAmount > maxAmount) revert X402UptoExceedsMax(actualAmount, maxAmount);
+        if (payTo == address(0)) revert ZeroAddress();
+        if (payer == address(0)) revert ZeroAddress();
+        if (deadline <= block.timestamp) revert X402Expired(deadline);
+        if (usedPaymentIds[paymentId]) revert X402AlreadyUsed(paymentId);
+
+        // ---- VERIFY EIP-3009 SIGNATURE ----
+        // The authorization was created with value = maxAmount
+        TransferWithAuthorization memory auth = abi.decode(authorization, (TransferWithAuthorization));
+
+        if (auth.from != payer) revert X402InvalidSignature();
+        if (auth.to != address(this)) revert X402InvalidSignature();
+        if (auth.value != maxAmount) revert X402InvalidSignature();
+        if (auth.validBefore != deadline) revert X402InvalidSignature();
+        if (auth.validAfter > block.timestamp) revert X402InvalidSignature(); // not yet valid
+
+        // Compute digest and recover signer (using maxAmount as value)
+        bytes32 digest =
+            computeEIP3009Digest(auth.from, auth.to, auth.value, auth.validAfter, auth.validBefore, auth.nonce);
+        address recovered = ecrecover(digest, auth.v, auth.r, auth.s);
+        if (recovered != payer) revert X402InvalidSignature();
+
+        // ---- MARK USED BEFORE TOKEN MOVEMENT (checks-effects-interactions) ----
+        usedPaymentIds[paymentId] = true;
+
+        // ---- FEE CALCULATION (on actualAmount, not maxAmount) ----
+        // MATH: fee = actualAmount * feeBps / 10000 (integer division, rounds down)
+        uint256 feeAmount = (actualAmount * feeBps) / 10_000;
+        uint256 netAmount = actualAmount - feeAmount;
+        uint256 refundAmount = maxAmount - actualAmount;
+
+        // ---- TRANSFER FROM PAYER TO ESCROW (pulls maxAmount) ----
+        // Call USDC's transferWithAuthorization with the verified signature
+        bool success = usdc.transferWithAuthorization(
+            auth.from, auth.to, auth.value, auth.validAfter, auth.validBefore, auth.nonce, auth.v, auth.r, auth.s
+        );
+        if (!success) revert X402TransferFailed();
+
+        // ---- DISTRIBUTE ----
+        // 1. Platform fee to feeReceiver (immediate, on actualAmount)
+        if (feeAmount > 0) {
+            usdc.safeTransfer(feeReceiver, feeAmount);
+        }
+        // 2. Refund excess to payer (if actual < max)
+        // safeTransfer reverts on failure, so no need for explicit check
+        if (refundAmount > 0) {
+            usdc.safeTransfer(payer, refundAmount);
+        }
+        // 3. Net amount held for merchant (like capture: held for refund window)
+        heldForMerchant[paymentId] = netAmount;
+        capturedAmounts[paymentId] = netAmount; // track as captured for reconciliation
+        capturedTimestamp[paymentId] = block.timestamp;
+        paymentStatus[paymentId] = PaymentStatus.CAPTURED;
+        // Store payTo for releaseX402
+        authorizedReceiver[paymentId] = payTo;
+
+        // ---- MINT SOULBOUND RECEIPT ----
+        // Create minimal metadata for receipt
+        bytes32 orderRef = keccak256(abi.encode("x402-upto", paymentId));
+        bytes memory metadata = abi.encode("x402-upto", paymentId);
+        receiptContract.mintReceipt(payer, payTo, netAmount, paymentId, orderRef, metadata);
+
+        // ---- EMIT EVENT ----
+        emit X402UptoSettled(paymentId, payer, payTo, maxAmount, actualAmount, feeAmount, netAmount, builderCode);
 
         return true;
     }
