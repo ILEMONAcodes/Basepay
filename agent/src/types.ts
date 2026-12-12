@@ -117,6 +117,7 @@ export interface X402PaymentPayload {
     r: `0x${string}`;
     s: `0x${string}`;
   };
+  /** Optional Builder Code for transaction attribution (ERC-8021) */
   builderCode?: `0x${string}`;
 }
 
@@ -155,4 +156,9 @@ export interface AgentConfig {
   privateKey: `0x${string}`;
   apiUrl: string;
   policy: SpendPolicy;
+  /** Builder Code configuration for transaction attribution */
+  builderCode?: {
+    code: string;
+    additionalCodes?: string[];
+  };
 }

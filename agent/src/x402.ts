@@ -16,6 +16,7 @@ import { privateKeyToAccount } from "viem/accounts";
 import { baseSepolia } from "viem/chains";
 import { X402PaymentRequirements, X402PaymentHeader, X402PaymentPayload, AgentConfig, AgentCallResult } from "./types.js";
 import { validatePaymentRequirements, logPolicyDecision, recordPayment, createSpendTracker } from "./policy.js";
+import { createBuilderCodeSuffix, DEFAULT_BASEPAY_BUILDER_CODE_CONFIG } from "./attribution.js";
 
 // ============ EIP-3009 CONSTANTS ============
 
@@ -116,6 +117,7 @@ export class X402Client {
   private config: AgentConfig;
   private walletClient: ReturnType<typeof createWalletClient>;
   private domainSeparator: Hex;
+  private builderCodeSuffix: `0x${string}` | undefined;
   private tracker = createSpendTracker();
   private nonceCounter = 0n;
 
@@ -124,10 +126,19 @@ export class X402Client {
 
     const account = privateKeyToAccount(config.privateKey);
 
+    // Configure Builder Code attribution if provided
+    if (config.builderCode?.code) {
+      this.builderCodeSuffix = createBuilderCodeSuffix({
+        code: config.builderCode.code,
+        additionalCodes: config.builderCode.additionalCodes,
+      });
+    }
+
     this.walletClient = createWalletClient({
       account,
       chain: baseSepolia,
       transport: http(config.rpcUrl),
+      dataSuffix: this.builderCodeSuffix, // Auto-append Builder Code to all transactions
     });
 
     this.domainSeparator = computeEIP3009DomainSeparator(config.policy.usdcAddress);
@@ -258,7 +269,7 @@ export class X402Client {
   private async createPaymentHeader(
     requirements: X402PaymentRequirements,
     amount: bigint
-  ): Promise<X402PaymentHeader> {
+  ): Promise<X402PaymentHeader & { builderCode?: `0x${string}` }> {
     const payer = this.address;
     const payTo = requirements.payTo as Hex;
     const usdcAddress = this.config.policy.usdcAddress;
@@ -306,7 +317,7 @@ export class X402Client {
     };
 
     // Build payment header
-    return {
+    const header: X402PaymentHeader & { builderCode?: `0x${string}` } = {
       x402Version: 1,
       scheme: requirements.scheme,
       network: requirements.network,
@@ -315,6 +326,13 @@ export class X402Client {
       amount: amount.toString(), // actual amount being paid this request
       authorization,
     };
+
+    // Include Builder Code for server-side settlement attribution
+    if (this.builderCodeSuffix) {
+      header.builderCode = this.builderCodeSuffix;
+    }
+
+    return header;
   }
 }
 

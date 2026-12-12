@@ -10,9 +10,10 @@
     "dev": "tsx src/index.ts"
   },
   "dependencies": {
-    "viem": "^2.21.0",
+    "commander": "^12.1.0",
     "dotenv": "^16.4.5",
-    "commander": "^12.1.0"
+    "ox": "^1.10.4",
+    "viem": "^2.21.0"
   },
   "devDependencies": {
     "@types/node": "^22.5.0",

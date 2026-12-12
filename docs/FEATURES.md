@@ -14,5 +14,5 @@
 | P1-10 | x402 API: fixed price then usage-based | PaymentEscrow.settleX402Exact/settleX402Upto/releaseX402 (EIP-3009, exact + upto schemes) | PaymentEscrow.t.sol (23 x402 tests) | API demo page | S10-11 | ✅ |
 | P1-11 | Buyer agent script within spend limits | agent/src/index.ts (call, status, reset) | agent compiles + CLI works | CLI log / UI | S14 | ✅ |
 | P1-12 | Soulbound purchase receipt (unit + fuzz) | PurchaseReceipt.mintReceipt/burnReceipt/tokenURI/getReceipt/getPayerReceipts (ERC-721 soulbound, Base64 URI) | PurchaseReceipt.t.sol (12 tests: mint, soulbound enforcement, tokenURI, getters, fuzz) + PaymentEscrow.t.sol (4 integration tests) | My receipts | S8 | ✅ |
-| P1-13 | Builder Codes attribution | | | n/a (tx proof) | S15 | ⬜ |
+| P1-13 | Builder Codes attribution | agent/src/attribution.ts (ERC-8021 suffix), x402 header | agent compiles + CLI works | n/a (tx proof) | S15 | ✅ |
 | P1-14 | Admin + merchant dashboards (Next.js) | | | Dashboards | S16 | ⬜ |

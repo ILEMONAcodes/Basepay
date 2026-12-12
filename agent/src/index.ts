@@ -47,11 +47,18 @@ function loadConfig(): AgentConfig {
     paymentEscrowAddress: process.env.PAYMENT_ESCROW_ADDRESS! as `0x${string}`,
   };
 
+  // Optional Builder Code for transaction attribution
+  const builderCode = process.env.BUILDER_CODE ? {
+    code: process.env.BUILDER_CODE,
+    additionalCodes: process.env.BUILDER_CODE_ADDITIONAL?.split(",").map(c => c.trim()) || [],
+  } : undefined;
+
   return {
     rpcUrl: process.env.BASE_SEPOLIA_RPC_URL!,
     privateKey: process.env.AGENT_PRIVATE_KEY! as `0x${string}`,
     apiUrl: process.env.X402_API_URL!,
     policy,
+    builderCode,
   };
 }
 
@@ -129,6 +136,13 @@ program
     console.log(`Chain: Base Sepolia (${config.policy.chainId})`);
     console.log(`USDC: ${config.policy.usdcAddress}`);
     console.log(`PaymentEscrow: ${config.policy.paymentEscrowAddress}`);
+    if (config.builderCode) {
+      console.log(`Builder Code: ${config.builderCode.code}`);
+      const additional = config.builderCode.additionalCodes ?? [];
+      if (additional.length > 0) {
+        console.log(`Additional Codes: ${additional.join(", ")}`);
+      }
+    }
     console.log("");
     console.log("--- Spend Policy (HARD LIMITS) ---");
     console.log(`Max per request: ${formatAmount(config.policy.maxPerRequest)} USDC`);
