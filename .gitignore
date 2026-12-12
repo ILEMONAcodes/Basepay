@@ -20,5 +20,9 @@ out/
 indexer/dist/
 indexer/node_modules/
 
+# Agent build artifacts & deps
+agent/dist/
+agent/node_modules/
+
 # macOS
 .DS_Store
